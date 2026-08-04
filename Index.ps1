@@ -293,6 +293,7 @@ if (-not $Parallel) {
     OutputPath    = [string]$Global:DumplingsOutput
     IsParallel    = $ThrottleLimit -gt 1
     ThrottleLimit = [int]$ThrottleLimit
+    TaskStates    = $TaskStates
     RunningJobs   = @()
     StopReason    = 'Completed'
     Items         = [ordered]@{}

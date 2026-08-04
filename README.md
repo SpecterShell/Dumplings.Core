@@ -113,7 +113,7 @@ Modules may also provide lifecycle scripts under `Hooks`:
 | `BeforeForcedWorkerStop` | Coordinator | Capture diagnostics and stop resources before terminating timed-out workers. |
 | `RunnerStopping` | Coordinator, once | Drain queues and dispose process-wide resources. |
 
-Startup and `BeforeTask` hooks run in module-name order and fail fast. Cleanup hooks run in reverse order, attempt every hook, and aggregate failures. Hook scripts receive one mutable `-Context` dictionary; keep module-specific state beneath `Context.Items` to avoid key collisions.
+Startup and `BeforeTask` hooks run in module-name order and fail fast. Cleanup hooks run in reverse order, attempt every hook, and aggregate failures. Hook scripts receive one mutable `-Context` dictionary; keep module-specific state beneath `Context.Items` to avoid key collisions. Coordinator-phase contexts (`RunnerStarting`, `BeforeForcedWorkerStop`, and `RunnerStopping`) additionally expose `StopReason`, `RunningJobs`, and `TaskStates`, the authoritative final state (`Pending`, `Running`, `Succeeded`, `Failed`, `Skipped`, or `Blocked`) of every planned task.
 
 ## Concurrency And Timeouts
 
