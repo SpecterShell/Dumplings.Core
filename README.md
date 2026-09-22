@@ -44,6 +44,7 @@ Running from another working directory changes where Core looks for `Preference.
 | `Path` | Task root. Defaults to `Tasks` under the current working directory. |
 | `PassThru` | Returns task objects instead of disposing them after execution. The caller becomes responsible for disposal. |
 | `ThrottleLimit` | Worker count. `1` runs in the coordinator runspace; larger values use `Start-ThreadJob`. |
+| `MeasurePerformance` | Write aggregate stage counts, durations and process peak memory to `Outputs/performance.json`. |
 | Remaining arguments | Parsed as preference overrides, for example `-Force`, `-EnableWrite`, or `-Timeout 7200`. |
 
 Core loads `.env`, `Preference.yaml`, `DUMPLINGS_SECRET`, and `Secret.yaml` before building the task plan. Command-line preferences override `Preference.yaml`; `Secret.yaml` overrides matching values from `DUMPLINGS_SECRET`.
@@ -81,6 +82,16 @@ Core does not interpret package fields beyond task construction and dependency p
 
 Shared-data tasks commonly begin with `#` and write values to `$Global:DumplingsStorage`. Core statically inspects literal shared-storage access to warn about undeclared providers, but it never silently adds inferred dependencies. Declare every dependency in `Config.yaml`.
 
+The coordinator parses each selected task's configuration and storage-access AST once, then passes an explicit context to `Worker.ps1`. Configurations are cloned for task ownership. The managed ready queue grants only tasks whose dependencies succeeded; waiting consumers do not occupy workers while unrelated tasks are ready. Failure and skip outcomes block descendants without constructing task objects. Cancellation wakes idle workers and settles remaining states before forced cleanup.
+
+`Worker.ps1` replaces the old recursive entry-script invocation and its internal `Parallel`/`WokID` switches. Public selection, preference overrides, hooks and `PassThru` remain supported. The existing runner timeout still applies to parallel execution; it has not been extended to interrupt the single-runspace path.
+
+## Measurements
+
+Use `-MeasurePerformance` to collect `Startup`, `Planning`, `Imports`, `TaskExecution`, `QueueWait`, `Download`, `Hash`, `Parsing`, `Manifest` and `Shutdown` durations when those stages execute. Measurements contain aggregate counts and elapsed milliseconds, never task names, URLs, tokens, exception messages or request bodies. The switch does not enable submission, messaging or state writes.
+
+Stages overlap: startup includes planning, manifest processing includes download/hash/parser work, and summed worker durations may exceed wall time. Peak working set covers the runner process, not browser or parser child processes. The isolated benchmark harness in the root repository's `Utilities/Testing` measures repeatable synthetic graphs and static workloads without external side effects.
+
 ## Runner State
 
 Core initializes the following globals for modules and tasks:
@@ -117,7 +128,7 @@ Startup and `BeforeTask` hooks run in module-name order and fail fast. Cleanup h
 
 ## Concurrency And Timeouts
 
-With `ThrottleLimit` greater than one, Core starts named thread jobs and shares the task queue, dependency signals, storage, and worker diagnostics with them. The coordinator waits up to `Preference.yaml`'s `Timeout` value, records each worker's last dequeued task, invokes forced-stop hooks, and then removes remaining jobs.
+With `ThrottleLimit` greater than one, Core starts named thread jobs and shares the ready-task scheduler, run context, storage, and worker diagnostics with them. The coordinator waits up to `Preference.yaml`'s `Timeout` value, records each worker's last acquired task, cancels the scheduler, invokes forced-stop hooks, and then removes remaining jobs.
 
 [`Libraries/Synchronization.psm1`](Libraries/Synchronization.psm1) provides scoped `Use-Mutex`, `Use-Semaphore`, and `Use-Monitor` helpers. Use these helpers instead of manually acquiring a primitive without a `finally` release path.
 
@@ -125,6 +136,8 @@ With `ThrottleLimit` greater than one, Core starts named thread jobs and shares 
 
 | Library | Responsibility |
 | --- | --- |
+| `Execution.psm1` | Ready-task scheduling, task configuration copies, and sanitized performance measurements. |
+| `Logging.psm1` | Shared runner and task log rendering. |
 | `ModuleHooks.psm1` | Hook discovery and ordered invocation. |
 | `Synchronization.psm1` | Exception-safe mutex, semaphore, and monitor scopes. |
 | `TaskDependency.psm1` | Explicit dependency graph and shared-storage diagnostics. |

@@ -14,7 +14,8 @@ function Get-DumplingsTaskStorageKey {
   .PARAMETER Path
     The path to a task script.
   .PARAMETER Access
-    Return all referenced keys, or only keys directly assigned by the script.
+    Return all referenced keys, only direct writes, or one Summary object with
+    All and Write arrays collected during a single AST traversal.
   #>
   [CmdletBinding()]
   [OutputType([string])]
@@ -23,7 +24,7 @@ function Get-DumplingsTaskStorageKey {
     [ValidateScript({ Test-Path -LiteralPath $_ -PathType Leaf })]
     [string]$Path,
 
-    [ValidateSet('All', 'Write')]
+    [ValidateSet('All', 'Write', 'Summary')]
     [string]$Access = 'All'
   )
 
@@ -42,17 +43,13 @@ function Get-DumplingsTaskStorageKey {
     }
 
     $Keys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $WriteKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $StorageExpression = '$Global:DumplingsStorage'
-    $StorageReferences = if ($Access -eq 'Write') {
-      @($Ast.FindAll({ param($Node) $Node -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true) |
-          ForEach-Object -Process { $_.Left })
-    } else {
-      $Ast.FindAll({
-          param($Node)
-          $Node -is [System.Management.Automation.Language.MemberExpressionAst] -or
-            $Node -is [System.Management.Automation.Language.IndexExpressionAst]
-        }, $true)
-    }
+    $StorageReferences = $Ast.FindAll({
+        param($Node)
+        $Node -is [System.Management.Automation.Language.MemberExpressionAst] -or
+        $Node -is [System.Management.Automation.Language.IndexExpressionAst]
+      }, $true)
 
     foreach ($Reference in $StorageReferences) {
       $Key = if (
@@ -71,10 +68,17 @@ function Get-DumplingsTaskStorageKey {
 
       if (-not [string]::IsNullOrWhiteSpace($Key)) {
         $null = $Keys.Add($Key)
+        if ($Reference.Parent -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+          [object]::ReferenceEquals($Reference.Parent.Left, $Reference)) {
+          $null = $WriteKeys.Add($Key)
+        }
       }
     }
 
-    $Keys | Sort-Object
+    if ($Access -eq 'Summary') {
+      [pscustomobject]@{ All = [string[]]@($Keys | Sort-Object); Write = [string[]]@($WriteKeys | Sort-Object) }
+    } elseif ($Access -eq 'Write') { $WriteKeys | Sort-Object }
+    else { $Keys | Sort-Object }
   }
 }
 
@@ -117,8 +121,9 @@ function Resolve-DumplingsTaskDependency {
     if (-not (Test-Path -LiteralPath $TaskPaths[$ProviderName] -PathType Leaf)) {
       throw "The dependency task '${ProviderName}' does not contain Script.ps1"
     }
-    $ProviderKeys = [string[]]@(Get-DumplingsTaskStorageKey -Path $TaskPaths[$ProviderName] -Access Write)
-    $StorageKeysByTask[$ProviderName] = [string[]]@(Get-DumplingsTaskStorageKey -Path $TaskPaths[$ProviderName])
+    $StorageSummary = Get-DumplingsTaskStorageKey -Path $TaskPaths[$ProviderName] -Access Summary
+    $ProviderKeys = $StorageSummary.Write
+    $StorageKeysByTask[$ProviderName] = $StorageSummary.All
     foreach ($Key in $ProviderKeys) {
       if ($ProvidersByKey.ContainsKey($Key)) {
         throw "DumplingsStorage key '${Key}' has multiple providers: '$($ProvidersByKey[$Key])' and '${ProviderName}'"
@@ -139,6 +144,7 @@ function Resolve-DumplingsTaskDependency {
   }
 
   $Dependencies = [System.Collections.Generic.Dictionary[string, string[]]]::new([System.StringComparer]::Ordinal)
+  $Tasks = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::Ordinal)
   $UndeclaredStorageDependencies = [System.Collections.Generic.Dictionary[string, string[]]]::new([System.StringComparer]::Ordinal)
   while ($PendingTasks.Count -gt 0) {
     $CurrentTask = $PendingTasks.Dequeue()
@@ -150,6 +156,12 @@ function Resolve-DumplingsTaskDependency {
     }
     if (-not $TaskConfig -or $TaskConfig -isnot [System.Collections.IDictionary]) {
       throw "The task config '$($ConfigPaths[$CurrentTask])' is not a valid dictionary"
+    }
+    $Tasks[$CurrentTask] = [pscustomobject]@{
+      Name       = $CurrentTask
+      Path       = [IO.Path]::GetDirectoryName($ConfigPaths[$CurrentTask])
+      ScriptPath = $TaskPaths[$CurrentTask]
+      Config     = $TaskConfig
     }
 
     $CurrentDependencies = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
@@ -209,27 +221,38 @@ function Resolve-DumplingsTaskDependency {
   }
 
   # Kahn's algorithm provides a deterministic plan and detects dependency cycles.
-  $Remaining = [System.Collections.Generic.HashSet[string]]::new($SelectedTasks, [System.StringComparer]::Ordinal)
+  $Dependents = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[string]]]::new([System.StringComparer]::Ordinal)
+  $Remaining = [System.Collections.Generic.Dictionary[string, int]]::new([System.StringComparer]::Ordinal)
+  foreach ($TaskNameValue in $SelectedTasks) {
+    $Dependents[$TaskNameValue] = [System.Collections.Generic.List[string]]::new()
+    $Remaining[$TaskNameValue] = $Dependencies[$TaskNameValue].Count
+  }
+  foreach ($TaskNameValue in $SelectedTasks) {
+    foreach ($Dependency in $Dependencies[$TaskNameValue]) { $Dependents[$Dependency].Add($TaskNameValue) }
+  }
   $OrderedTasks = [System.Collections.Generic.List[string]]::new()
+  $ReadyTasks = @($SelectedTasks | Where-Object { $Remaining[$_] -eq 0 } | Sort-Object)
   while ($Remaining.Count -gt 0) {
-    $ReadyTasks = @($Remaining | Where-Object {
-        $Candidate = $_
-        -not $Dependencies[$Candidate].Where({ $Remaining.Contains($_) }, 'First')
-      } | Sort-Object)
-
     if ($ReadyTasks.Count -eq 0) {
-      throw "A task dependency cycle was detected among: $(@($Remaining | Sort-Object) -join ', ')"
+      throw "A task dependency cycle was detected among: $(@($Remaining.Keys | Sort-Object) -join ', ')"
     }
-
+    $NextReady = [System.Collections.Generic.List[string]]::new()
     foreach ($ReadyTask in $ReadyTasks) {
       $OrderedTasks.Add($ReadyTask)
       $null = $Remaining.Remove($ReadyTask)
+      foreach ($Child in $Dependents[$ReadyTask]) {
+        $Remaining[$Child]--
+        if ($Remaining[$Child] -eq 0) { $NextReady.Add($Child) }
+      }
     }
+    $ReadyTasks = @($NextReady | Sort-Object)
   }
 
   return [pscustomobject]@{
     TaskNames                     = [string[]]$OrderedTasks.ToArray()
     Dependencies                  = $Dependencies
+    Dependents                    = $Dependents
+    Tasks                         = $Tasks
     StorageKeys                   = $StorageKeysByTask
     ProvidersByKey                = $ProvidersByKey
     UndeclaredStorageDependencies = $UndeclaredStorageDependencies

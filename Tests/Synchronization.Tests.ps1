@@ -138,11 +138,11 @@ try {
   }
 
   It 'loads synchronization into parallel workers before task modules' {
-    $Runner = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..' 'Index.ps1') -Raw
-    $WorkerImport = "Import-Module (Join-Path `$Private:WorkerCoreLibraryPath 'Synchronization.psm1') -Force -Global"
-    $TaskModuleImport = "Join-Path `$Private:ModulePath '*' 'Index.ps1'"
+    $Runner = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..' 'Worker.ps1') -Raw
+    $WorkerImport = "foreach (`$Library in 'Synchronization'"
+    $TaskModuleImport = 'foreach ($ModuleIndex in $Context.ModuleIndexes)'
 
-    $Runner | Should -Match ([regex]::Escape("`$Private:WorkerCoreLibraryPath = Join-Path `$Global:DumplingsRoot 'Core' 'Libraries'"))
+    $Runner | Should -Match 'Import-Module.+Context.CorePath.+Global'
     $Runner.IndexOf($WorkerImport, [StringComparison]::Ordinal) | Should -BeGreaterOrEqual 0
     $Runner.IndexOf($WorkerImport, [StringComparison]::Ordinal) |
       Should -BeLessThan $Runner.IndexOf($TaskModuleImport, [StringComparison]::Ordinal)

@@ -90,9 +90,10 @@ Describe 'Dumplings module lifecycle hooks' {
     $Runner = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..' 'Index.ps1') -Raw
 
     $Runner | Should -Not -Match 'WebDriver|__DumplingsWebDriverLeasePool'
-    $Runner | Should -Match 'Invoke-DumplingsModuleHook.+BeforeTask'
-    $Runner | Should -Match 'Invoke-DumplingsModuleHook.+AfterTask'
-    $Runner.IndexOf('ModuleHooks\Invoke-DumplingsModuleHook -Plan $DumplingsModuleHookPlan -Name BeforeForcedWorkerStop') |
+    $Worker = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..' 'Worker.ps1') -Raw
+    $Worker | Should -Match 'Invoke-DumplingsModuleHook.+BeforeTask'
+    $Worker | Should -Match 'Invoke-DumplingsModuleHook.+AfterTask'
+    $Runner.IndexOf('ModuleHooks\Invoke-DumplingsModuleHook -Plan $HookPlan -Name BeforeForcedWorkerStop') |
       Should -BeLessThan $Runner.IndexOf('$Jobs | Remove-Job -Force')
   }
 }
