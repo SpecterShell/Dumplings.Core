@@ -58,8 +58,7 @@ param (
 )
 
 
-# Startup and cleanup are coordinator-owned. Worker.ps1 receives explicit state
-# instead of re-entering this script with hidden parameters and $using variables.
+# The coordinator owns startup and cleanup and passes state to Worker.ps1.
 $StartedAt = [Diagnostics.Stopwatch]::GetTimestamp()
 $CorePath = $PSScriptRoot
 foreach ($Library in 'Synchronization', 'ModuleHooks', 'TaskDependency', 'WorkerState', 'Execution', 'Logging') {

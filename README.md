@@ -1,8 +1,8 @@
 # Dumplings.Core
 
-Dumplings.Core is the PowerShell 7.4+ task runner for [Dumplings](https://github.com/SpecterShell/Dumplings). It discovers task directories, resolves explicit dependencies, initializes shared state, loads submodules, runs tasks in one or more thread-job workers, invokes module lifecycle hooks, and performs deterministic cleanup.
+Dumplings.Core is the PowerShell 7.4+ task runner for [Dumplings](https://github.com/SpecterShell/Dumplings). It loads modules, schedules tasks and their dependencies, and manages worker state and cleanup through lifecycle hooks.
 
-Core is infrastructure only. Package-specific behavior belongs in tasks, while reusable package and WinGet behavior belongs in PackageModule.
+Tasks contain package-specific behavior. PackageModule provides reusable package and WinGet functions.
 
 ## Repository Position
 
@@ -47,7 +47,7 @@ Running from another working directory changes where Core looks for `Preference.
 | `MeasurePerformance` | Write aggregate stage counts, durations and process peak memory to `Outputs/performance.json`. |
 | Remaining arguments | Parsed as preference overrides, for example `-Force`, `-EnableWrite`, or `-Timeout 7200`. |
 
-Core loads `.env`, `Preference.yaml`, `DUMPLINGS_SECRET`, and `Secret.yaml` before building the task plan. Command-line preferences override `Preference.yaml`; `Secret.yaml` overrides matching values from `DUMPLINGS_SECRET`.
+Core loads `.env`, `Preference.yaml`, `DUMPLINGS_SECRET`, and `Secret.yaml` before building the task plan. Command-line preferences override `Preference.yaml`. `Secret.yaml` overrides matching values from `DUMPLINGS_SECRET`.
 
 ## Task Contract
 
@@ -68,11 +68,11 @@ DependsOn:
 - '#Vendor'
 ```
 
-Core does not interpret package fields beyond task construction and dependency planning. Model-specific configuration belongs to the model that consumes it.
+Core uses configuration for task construction and dependency planning. Each task model interprets its own fields.
 
 ## Dependency Planning
 
-`DependsOn` accepts one task name or an array of task names. Core:
+`DependsOn` accepts one task name or an array of names.
 
 1. Recursively includes dependencies of explicitly selected tasks.
 2. Rejects missing tasks and dependency cycles.
@@ -82,19 +82,19 @@ Core does not interpret package fields beyond task construction and dependency p
 
 Shared-data tasks commonly begin with `#` and write values to `$Global:DumplingsStorage`. Core statically inspects literal shared-storage access to warn about undeclared providers, but it never silently adds inferred dependencies. Declare every dependency in `Config.yaml`.
 
-The coordinator parses each selected task's configuration and storage-access AST once, then passes an explicit context to `Worker.ps1`. Configurations are cloned for task ownership. The managed ready queue grants only tasks whose dependencies succeeded; waiting consumers do not occupy workers while unrelated tasks are ready. Failure and skip outcomes block descendants without constructing task objects. Cancellation wakes idle workers and settles remaining states before forced cleanup.
+The coordinator parses each selected task's configuration and storage-access AST once, then passes a context to `Worker.ps1`. Each task receives its own configuration copy. The ready queue grants tasks only after their dependencies succeed, leaving workers available while consumers wait. Failed or skipped dependencies block descendants before task construction. Cancellation wakes idle workers and settles remaining states before forced cleanup.
 
-`Worker.ps1` replaces the old recursive entry-script invocation and its internal `Parallel`/`WokID` switches. Public selection, preference overrides, hooks and `PassThru` remain supported. The existing runner timeout still applies to parallel execution; it has not been extended to interrupt the single-runspace path.
+`Worker.ps1` runs parallel tasks. The runner timeout applies only to parallel execution and cannot interrupt the single-runspace path.
 
 ## Measurements
 
 Use `-MeasurePerformance` to collect `Startup`, `Planning`, `Imports`, `TaskExecution`, `QueueWait`, `Download`, `Hash`, `Parsing`, `Manifest` and `Shutdown` durations when those stages execute. Measurements contain aggregate counts and elapsed milliseconds, never task names, URLs, tokens, exception messages or request bodies. The switch does not enable submission, messaging or state writes.
 
-Stages overlap: startup includes planning, manifest processing includes download/hash/parser work, and summed worker durations may exceed wall time. Peak working set covers the runner process, not browser or parser child processes. The isolated benchmark harness in the root repository's `Utilities/Testing` measures repeatable synthetic graphs and static workloads without external side effects.
+Stage measurements overlap. Startup includes planning, and manifest processing includes downloading, hashing, and parsing. Summed worker durations may exceed wall time. Peak working set measures the runner process only. The benchmark harness in `Utilities/Testing` measures repeatable synthetic graphs and static workloads without external side effects.
 
 ## Runner State
 
-Core initializes the following globals for modules and tasks:
+Core initializes these globals for modules and tasks.
 
 | Variable | Purpose |
 | --- | --- |
@@ -124,13 +124,13 @@ Modules may also provide lifecycle scripts under `Hooks`:
 | `BeforeForcedWorkerStop` | Coordinator | Capture diagnostics and stop resources before terminating timed-out workers. |
 | `RunnerStopping` | Coordinator, once | Drain queues and dispose process-wide resources. |
 
-Startup and `BeforeTask` hooks run in module-name order and fail fast. Cleanup hooks run in reverse order, attempt every hook, and aggregate failures. Hook scripts receive one mutable `-Context` dictionary; keep module-specific state beneath `Context.Items` to avoid key collisions. Coordinator-phase contexts (`RunnerStarting`, `BeforeForcedWorkerStop`, and `RunnerStopping`) additionally expose `StopReason`, `RunningJobs`, and `TaskStates`, the authoritative final state (`Pending`, `Running`, `Succeeded`, `Failed`, `Skipped`, or `Blocked`) of every planned task.
+Startup and `BeforeTask` hooks run in module-name order and fail fast. Cleanup hooks run in reverse order, attempt every hook, and aggregate failures. Hook scripts receive one mutable `-Context` dictionary. Keep module-specific state beneath `Context.Items` to avoid key collisions. Coordinator hooks (`RunnerStarting`, `BeforeForcedWorkerStop`, and `RunnerStopping`) also expose `StopReason`, `RunningJobs`, and `TaskStates`. Each task's final state is `Pending`, `Running`, `Succeeded`, `Failed`, `Skipped`, or `Blocked`.
 
 ## Concurrency And Timeouts
 
 With `ThrottleLimit` greater than one, Core starts named thread jobs and shares the ready-task scheduler, run context, storage, and worker diagnostics with them. The coordinator waits up to `Preference.yaml`'s `Timeout` value, records each worker's last acquired task, cancels the scheduler, invokes forced-stop hooks, and then removes remaining jobs.
 
-[`Libraries/Synchronization.psm1`](Libraries/Synchronization.psm1) provides scoped `Use-Mutex`, `Use-Semaphore`, and `Use-Monitor` helpers. Use these helpers instead of manually acquiring a primitive without a `finally` release path.
+[`Libraries/Synchronization.psm1`](Libraries/Synchronization.psm1) provides scoped `Use-Mutex`, `Use-Semaphore`, and `Use-Monitor` helpers. These helpers release ownership in `finally`.
 
 ## Libraries
 
