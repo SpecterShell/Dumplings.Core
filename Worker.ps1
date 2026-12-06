@@ -1,0 +1,256 @@
+# SPDX-License-Identifier: Apache-2.0
+#Requires -Version 7.4
+<#
+.SYNOPSIS
+  Execute dependency-ready tasks using one explicit, run-owned context.
+.PARAMETER Context
+  Shared services and immutable planning inputs prepared by Index.ps1.
+.PARAMETER WorkerId
+  Numeric worker identity used for logging, ownership, and progress.
+.PARAMETER PassThru
+  Return detached provider task results, or live objects for legacy custom classes.
+#>
+param ([Parameter(Mandatory)]$Context, [int]$WorkerId, [switch]$PassThru)
+
+Set-StrictMode -Version 3
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+if (Test-Path Env:CI) { $ProgressPreference = 'SilentlyContinue' }
+$WokName = "DumplingsWok${WorkerId}"
+$Global:DumplingsRoot = $Context.RootPath
+$Global:DumplingsPreference = $Context.Preference
+$Global:DumplingsSecret = $Context.Secret
+$Global:DumplingsStorage = $Context.Storage
+$Global:DumplingsSessionStorage = [ordered]@{}
+$Global:DumplingsDefaultParameterValues = $Context.DefaultParameterValues
+$Global:DumplingsCache = $Context.CachePath
+$Global:DumplingsOutput = $Context.OutputPath
+$Global:DumplingsLogIdentifier = @($WokName)
+$Script:DumplingsLogIdentifier = @($WokName)
+if ($Global:DumplingsDefaultParameterValues) { $PSDefaultParameterValues = $Global:DumplingsDefaultParameterValues }
+$WorkerHookContext = [ordered]@{
+  RootPath = $Context.RootPath; ModulePath = $Context.ModulePath; Preference = $Context.Preference
+  Storage = $Context.Storage; CachePath = $Context.CachePath; OutputPath = $Context.OutputPath
+  IsParallel = $Context.IsParallel; WorkerName = $WokName; WorkerId = $WorkerId
+  Registry = $Context.Registry; Scope = $null; PluginRuntime = $null; PluginRegistry = $null
+  Items = [ordered]@{}; HookName = $null; HookPath = $null
+}
+$PluginDirectories = @($Context.PluginPlan.Directories | ForEach-Object { [IO.Path]::TrimEndingDirectorySeparator($_) + [IO.Path]::DirectorySeparatorChar })
+$PathComparer = if ($IsWindows) { [StringComparer]::OrdinalIgnoreCase } else { [StringComparer]::Ordinal }
+$PreloadedPaths = [Collections.Generic.HashSet[string]]::new($PathComparer)
+foreach ($LoadedModule in (Get-Module)) {
+  if ($LoadedModule.Path) { $null = $PreloadedPaths.Add($LoadedModule.Path) }
+}
+$TaskProvidersInitialized = $false
+$PluginLoad = $null
+try {
+  $WorkerHookContext.Scope = $Context.WorkerScopes.CreateChild($WokName)
+  $StartedAt = [Diagnostics.Stopwatch]::GetTimestamp()
+  try {
+    foreach ($Library in 'AssemblyCache', 'Synchronization', 'ModuleHooks', 'Execution', 'Logging', 'Framework') {
+      $LibraryPath = Join-Path $Context.CorePath 'Libraries' "$Library.psm1"
+      if (-not $PreloadedPaths.Contains($LibraryPath)) {
+        Import-Module $LibraryPath -Global -ErrorAction Stop
+      }
+    }
+    Import-Module (Join-Path $Context.CorePath 'Libraries' 'TaskProviders.psm1') -Scope Local -ErrorAction Stop
+    TaskProviders\Initialize-DumplingsTaskProviders
+    $TaskProvidersInitialized = $true
+    $AllowLazy = if ($Context.Contains('LazyPluginImport')) { [bool]$Context.LazyPluginImport } else { $true }
+    $PluginLoad = . (Join-Path $Context.CorePath 'Libraries/Import-DumplingsPluginLoadPlan.ps1') -Plan $Context.PluginPlan -Scope $WorkerHookContext.Scope -ActivationFilter Worker -AllowLazy $AllowLazy -PassThru
+    if ($PluginLoad.Runtime) {
+      $WorkerHookContext.PluginRuntime = $PluginLoad.Runtime
+      $WorkerHookContext.PluginRegistry = $PluginLoad.Runtime.Registry
+      $Global:DumplingsSessionStorage.PluginRuntime = $WorkerHookContext.PluginRuntime
+      $Global:DumplingsSessionStorage.PluginRegistry = $WorkerHookContext.PluginRegistry
+    }
+  } finally {
+    if ($Context.Performance) { $Context.Performance.Record('Imports', $StartedAt) }
+  }
+  if ($WorkerHookContext.PluginRuntime) {
+    PluginRuntime\Invoke-DumplingsPluginHook -Runtime $WorkerHookContext.PluginRuntime -Name 'worker:starting' -Context $WorkerHookContext
+  }
+  ModuleHooks\Invoke-DumplingsModuleHook -Plan $Context.HookPlan -Name WorkerStarting -Context $WorkerHookContext
+  while ($true) {
+    $StartedAt = [Diagnostics.Stopwatch]::GetTimestamp()
+    $TaskName = $Context.Scheduler.Acquire($WokName)
+    if ($Context.Performance) { $Context.Performance.Record('QueueWait', $StartedAt) }
+    if ($null -eq $TaskName) { break }
+    $Context.Tracker[$WokName] = $TaskName
+    $Global:DumplingsLogIdentifier = @($WokName, $TaskName)
+    $StartedAt = [Diagnostics.Stopwatch]::GetTimestamp()
+    $Task = $null
+    $LegacyTask = $false
+    $Snapshot = $null
+    $TaskHookContext = $null
+    $TaskHookPlan = $Context.HookPlan
+    $TaskRuntime = $null
+    $TaskErrors = [Collections.Generic.List[string]]::new()
+    $Outcome = 'Failed'
+    try {
+      $Record = $Context.Plan.Tasks[$TaskName]
+      if ($Record.TaskPreset -and $Record.TaskPreset.HookPlan) { $TaskHookPlan = $Record.TaskPreset.HookPlan }
+      $TaskType = $Record.Config.Type
+      $TaskHookContext = [ordered]@{
+        RootPath = $Context.RootPath; ModulePath = $Context.ModulePath; Preference = $Context.Preference
+        Storage = $Context.Storage; CachePath = $Context.CachePath; OutputPath = $Context.OutputPath
+        IsParallel = $Context.IsParallel; WorkerName = $WokName; WorkerId = $WorkerId
+        Task = $null; TaskName = $TaskName; InvocationId = [guid]::NewGuid().ToString('N')
+        Registry = $Context.Registry; Scope = $WorkerHookContext.Scope.CreateChild($TaskName)
+        PluginRuntime = $WorkerHookContext.PluginRuntime; PluginRegistry = $WorkerHookContext.PluginRegistry; TaskRuntime = $null
+        SourceBinding = $Context.SourceBindings[$TaskName]
+        InvocationError = $null; Items = [ordered]@{}; HookName = $null; HookPath = $null
+      }
+      try {
+        $Global:DumplingsSessionStorage.TaskScope = $TaskHookContext.Scope
+        $Global:DumplingsSessionStorage.SourceBinding = $TaskHookContext.SourceBinding
+        $Properties = @{ Name = $TaskName; Path = $Record.Path; Config = (Copy-DumplingsTaskConfiguration $Record.Config) }
+        if ($Record.TaskPreset) {
+          $TaskRuntime = TaskProviders\Start-DumplingsTaskPluginScope -TaskPreset $Record.TaskPreset -PluginLoad $PluginLoad -Scope $TaskHookContext.Scope
+          $TaskHookContext.TaskRuntime = $TaskRuntime
+          $Properties.Services = $TaskRuntime.GetServices($Record.TaskPreset.EntryId)
+          $Properties.TaskPreset = [ordered]@{
+            Path = $Record.TaskPreset.Path; RootPath = $Record.TaskPreset.RootPath; EntryId = $Record.TaskPreset.EntryId
+            ConfigOrigins = Copy-DumplingsTaskConfiguration $Record.TaskPreset.Origin
+          }
+        }
+        $Task = TaskProviders\New-DumplingsProviderTask -Name $TaskType -Properties $Properties -Scope $TaskHookContext.Scope -AllowLegacy:(!$Record.TaskPreset)
+        if ($null -eq $Task) {
+          $LegacyTask = $true
+          $Task = New-Object -TypeName $TaskType -ArgumentList $Properties
+        }
+        $TaskHookContext.Task = $Task
+        try {
+          if ($WorkerHookContext.PluginRuntime) {
+            PluginRuntime\Invoke-DumplingsPluginHook -Runtime $WorkerHookContext.PluginRuntime -Name 'task:before' -Context $TaskHookContext
+          }
+          if ($TaskRuntime) {
+            PluginRuntime\Invoke-DumplingsPluginHook -Runtime $TaskRuntime -Name 'task:before' -Context $TaskHookContext
+          }
+          ModuleHooks\Invoke-DumplingsModuleHook -Plan $TaskHookPlan -Name BeforeTask -Context $TaskHookContext
+          if ($LegacyTask) { $Task.Invoke() }
+          else { TaskProviders\Invoke-DumplingsProviderTask -Task $Task -Preference $Context.Preference -ErrorAction Stop }
+        } catch {
+          $Task.InvocationSucceeded = $false
+          $Task.InvocationSkipped = $false
+          $TaskHookContext.InvocationError = $_
+          $TaskErrors.Add($_.Exception.Message)
+          Write-Log "A task lifecycle operation failed: $_" -Level Error
+        } finally {
+          try { ModuleHooks\Invoke-DumplingsModuleHook -Plan $TaskHookPlan -Name AfterTask -Context $TaskHookContext }
+          catch {
+            $Task.InvocationSucceeded = $false
+            $Task.InvocationSkipped = $false
+            $TaskErrors.Add($_.Exception.Message)
+            Write-Log "A task cleanup hook failed: $_" -Level Error
+          }
+          if ($TaskRuntime) {
+            try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $TaskRuntime -Name 'task:after' -Context $TaskHookContext -Reverse }
+            catch {
+              $Task.InvocationSucceeded = $false
+              $Task.InvocationSkipped = $false
+              $TaskErrors.Add($_.Exception.Message)
+              Write-Log "A task plugin cleanup hook failed: $_" -Level Error
+            }
+          }
+          if ($WorkerHookContext.PluginRuntime) {
+            try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $WorkerHookContext.PluginRuntime -Name 'task:after' -Context $TaskHookContext -Reverse }
+            catch {
+              $Task.InvocationSucceeded = $false
+              $Task.InvocationSkipped = $false
+              $TaskErrors.Add($_.Exception.Message)
+              Write-Log "A worker plugin task-after hook failed: $_" -Level Error
+            }
+          }
+        }
+      } finally {
+        $Global:DumplingsSessionStorage.Remove('SourceBinding')
+        $Global:DumplingsSessionStorage.Remove('TaskScope')
+        try {
+          try { if ($TaskRuntime) { $TaskRuntime.Dispose() } }
+          finally { $TaskHookContext.Scope.Dispose() }
+        } catch {
+          if ($null -ne $Task) {
+            $Task.InvocationSucceeded = $false
+            $Task.InvocationSkipped = $false
+          }
+          Write-Log "Task resource cleanup failed: $_" -Level Error
+          $TaskErrors.Add($_.Exception.Message)
+        }
+      }
+      if ($PassThru -and !$LegacyTask) { $Snapshot = TaskProviders\New-DumplingsTaskSnapshot -Task $Task -Type $TaskType }
+      $Outcome = if ($Task.InvocationSucceeded) { 'Succeeded' } elseif ($Task.InvocationSkipped) { 'Skipped' } else { 'Failed' }
+    } catch {
+      $TaskErrors.Add($_.Exception.Message)
+      Write-Log "Failed to initialize or execute task: $_" -Level Error
+    } finally {
+      if ($null -ne $TaskHookContext) {
+        $TaskHookContext.Outcome = $Outcome
+        if ($TaskErrors.Count) { $TaskHookContext.InvocationError = $TaskErrors -join [Environment]::NewLine }
+        try { ModuleHooks\Invoke-DumplingsModuleHook -Plan $TaskHookPlan -Name TaskCompleted -Context $TaskHookContext }
+        catch { Write-Log "Failed to report task completion: $_" -Level Warning }
+        if ($WorkerHookContext.PluginRuntime) {
+          try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $WorkerHookContext.PluginRuntime -Name 'task:completed' -Context $TaskHookContext -Reverse }
+          catch { Write-Log "Failed to run plugin task:completed hook: $_" -Level Warning }
+        }
+      }
+      $null = $Context.Scheduler.Complete($WokName, $TaskName, $Outcome)
+      if ($Context.Performance) { $Context.Performance.Record('TaskExecution', $StartedAt) }
+      if ($Snapshot) { Write-Output -InputObject $Snapshot }
+      if ($LegacyTask -and $Task) {
+        if ($PassThru) { Write-Output -InputObject $Task }
+        else { try { $Task.Dispose() } catch { Write-Log "Task cleanup failed: $_" -Level Warning } }
+      }
+      $Global:DumplingsLogIdentifier = @($WokName)
+      Write-Progress -Id 0 -Activity Dumplings -PercentComplete (100 * $Context.Scheduler.CompletedCount / $Context.Scheduler.Count) -Status "$($Context.Scheduler.CompletedCount)/$($Context.Scheduler.Count)" -CurrentOperation $TaskName
+    }
+  }
+} finally {
+  # A worker can fail during imports or hooks. Release its active task even when
+  # ordinary task completion was bypassed, waking other workers and dependents.
+  $Context.Scheduler.FailWorker($WokName)
+  try {
+    try {
+      if (Get-Command 'ModuleHooks\Invoke-DumplingsModuleHook' -ErrorAction SilentlyContinue) {
+        ModuleHooks\Invoke-DumplingsModuleHook -Plan $Context.HookPlan -Name WorkerStopping -Context $WorkerHookContext
+      }
+      if ($WorkerHookContext.PluginRuntime) {
+        try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $WorkerHookContext.PluginRuntime -Name 'worker:stopping' -Context $WorkerHookContext -Reverse }
+        catch { Write-Log "Failed to run plugin worker:stopping hook: $_" -Level Warning }
+      }
+    } finally {
+      try {
+        if ($PluginLoad -and $PluginLoad.Runtime) {
+          $PluginLoad.Runtime.Dispose()
+        }
+      } finally {
+        $Global:DumplingsSessionStorage.Remove('PluginRuntime')
+        $Global:DumplingsSessionStorage.Remove('PluginRegistry')
+        if ($TaskProvidersInitialized) { TaskProviders\Clear-DumplingsTaskProviders }
+        if ($WorkerHookContext.Scope) { $WorkerHookContext.Scope.Dispose() }
+      }
+    }
+  } finally {
+    if ($PluginDirectories.Count) {
+      $comparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+      $remaining = @(foreach ($Module in (Get-Module)) {
+          if (!$Module.Path -or $PreloadedPaths.Contains($Module.Path)) { continue }
+          foreach ($Directory in $PluginDirectories) {
+            if ($Module.Path.StartsWith($Directory, $comparison)) { $Module; break }
+          }
+        })
+      # Unload consumers before their RequiredModules. Paths distinguish loaded
+      # copies with the same module name.
+      while ($remaining.Count) {
+        $required = [Collections.Generic.HashSet[string]]::new($PathComparer)
+        foreach ($module in $remaining) {
+          foreach ($dependency in $module.RequiredModules) { $null = $required.Add($dependency.Path) }
+        }
+        $consumers = @($remaining.Where({ !$required.Contains($_.Path) }))
+        if (!$consumers.Count) { throw "Cannot resolve the module unload order for: $($remaining.Name -join ', ')." }
+        $consumers | Remove-Module -ErrorAction Stop
+        $remaining = @($remaining.Where({ $required.Contains($_.Path) }))
+      }
+    }
+  }
+}
