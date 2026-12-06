@@ -55,21 +55,23 @@ Describe 'Dumplings synchronization helpers' {
     $ReleasePath = Join-Path $TestDrive 'process-release'
     $ChildScriptPath = Join-Path $TestDrive 'Hold-Mutex.ps1'
     Set-Content -LiteralPath $ChildScriptPath -Value @'
-param($MutexName, $ReadyPath, $ReleasePath)
-$Mutex = [Threading.Mutex]::new($false, $MutexName)
-try {
-  $null = $Mutex.WaitOne()
+param($ModulePath, $MutexName, $ReadyPath, $ReleasePath)
+Import-Module $ModulePath -Force
+Use-Mutex -Name $MutexName -ScriptBlock {
   [IO.File]::WriteAllText($ReadyPath, 'ready')
   while (-not [IO.File]::Exists($ReleasePath)) { Start-Sleep -Milliseconds 20 }
-} finally {
-  $Mutex.ReleaseMutex()
-  $Mutex.Dispose()
 }
 '@
-    $Process = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList @(
-      '-NoLogo', '-NoProfile', '-NonInteractive', '-File', $ChildScriptPath,
-      $MutexName, $ReadyPath, $ReleasePath
-    ) -PassThru -WindowStyle Hidden
+    $StartParams = @{
+      FilePath     = (Get-Process -Id $PID).Path
+      ArgumentList = @(
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-File', $ChildScriptPath,
+        $Script:SynchronizationModulePath, $MutexName, $ReadyPath, $ReleasePath
+      )
+      PassThru     = $true
+    }
+    if ($IsWindows) { $StartParams['WindowStyle'] = 'Hidden' }
+    $Process = Start-Process @StartParams
 
     try {
       $Ready = [Diagnostics.Stopwatch]::StartNew()
