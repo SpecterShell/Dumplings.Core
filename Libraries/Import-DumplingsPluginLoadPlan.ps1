@@ -29,7 +29,8 @@ param(
   [Alias('Scope')]$DumplingsImportScope,
   [Alias('HostServices')][Collections.IDictionary[]]$DumplingsImportHostServices = @(),
   [Alias('ActivationFilter')][ValidateSet('All', 'Worker', 'Host')][string]$DumplingsImportActivation = 'All',
-  [Alias('AllowLazy')][bool]$DumplingsImportAllowLazy = $true
+  [Alias('AllowLazy')][bool]$DumplingsImportAllowLazy = $true,
+  [Alias('SkipRuntimeIds')][string[]]$DumplingsImportSkipRuntimeIds = @()
 )
 
 try {
@@ -144,9 +145,13 @@ try {
     if ($DumplingsImportEntry.Initialize) { $null = . $DumplingsImportEntry.Initialize }
   }
 
+  $DumplingsImportSkipSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  foreach ($DumplingsImportSkipId in $DumplingsImportSkipRuntimeIds) {
+    if (-not [string]::IsNullOrWhiteSpace($DumplingsImportSkipId)) { $null = $DumplingsImportSkipSet.Add($DumplingsImportSkipId) }
+  }
   $DumplingsImportOwners = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
   $DumplingsImportHasRuntime = $DumplingsImportHostServices.Count -gt 0 -or
-  $DumplingsImportFilteredEntries.Where({ $_.Runtime -or $_.TaskType }, 'First').Count -gt 0
+  $DumplingsImportFilteredEntries.Where({ ($_.Runtime -or $_.TaskType) -and -not $DumplingsImportSkipSet.Contains($_.Id) }, 'First').Count -gt 0
 
   if ($DumplingsImportHasRuntime) {
     if (-not (Get-Command 'PluginPreset\Read-DumplingsPluginPreset' -ErrorAction SilentlyContinue)) {
@@ -156,7 +161,7 @@ try {
       Import-Module -Name (Join-Path $PSScriptRoot 'PluginRuntime.psm1') -Global -ErrorAction Stop
     }
     foreach ($DumplingsImportEntry in $DumplingsImportFilteredEntries) {
-      if (!$DumplingsImportEntry.Runtime -and !$DumplingsImportEntry.TaskType) { continue }
+      if ((!$DumplingsImportEntry.Runtime -and !$DumplingsImportEntry.TaskType) -or $DumplingsImportSkipSet.Contains($DumplingsImportEntry.Id)) { continue }
       $DumplingsImportIsDeferredLazy = $DumplingsImportAllowLazy -and
       ($DumplingsImportEntry.Activation ?? 'Eager') -ceq 'Lazy' -and
       -not $DumplingsImportLoadedSet.Contains($DumplingsImportEntry.Id)
@@ -260,7 +265,7 @@ try {
 } finally {
   # The loader itself must not leave temporary variables in the caller's scope.
   Remove-Variable -Name DumplingsImportPlan, DumplingsImportPassThru, DumplingsImportScope,
-  DumplingsImportHostServices, DumplingsImportActivation, DumplingsImportAllowLazy,
+  DumplingsImportHostServices, DumplingsImportActivation, DumplingsImportAllowLazy, DumplingsImportSkipRuntimeIds, DumplingsImportSkipSet,
   DumplingsImportEntry, DumplingsImportEntryById, DumplingsImportLoadedSet, DumplingsImportLoadedModules,
   DumplingsImportPathComparer, DumplingsImportDeferredConfigs, DumplingsImportDeferredOwners,
   DumplingsImportEffectiveActivation, DumplingsImportIsDeferredLazy, DumplingsImportPrevLazyCtx,

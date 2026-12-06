@@ -226,11 +226,15 @@ function Start-DumplingsHost {
       $HostLoad = . (Join-Path $PSScriptRoot 'Import-DumplingsPluginLoadPlan.ps1') `
         -Plan $PluginPlan -Scope $HostScope -HostServices @($CoreHostServiceDef) -ActivationFilter Host -PassThru
       $HostRuntime = $HostContext.Runtime = $HostLoad.Runtime
+      $HostContext.LoadedActivation = 'Host'
     } elseif ($null -eq $FallbackEntrypoint) {
       # Direct Cordis host mode: load and activate the full selected plugin composition in this runspace.
       $HostLoad = . (Join-Path $PSScriptRoot 'Import-DumplingsPluginLoadPlan.ps1') `
         -Plan $PluginPlan -Scope $HostScope -HostServices @($CoreHostServiceDef) -ActivationFilter All -PassThru
       $HostRuntime = $HostContext.Runtime = $HostLoad.Runtime
+      $HostContext.LoadedActivation = 'All'
+    } else {
+      $HostContext.LoadedActivation = 'None'
     }
 
     if ($HostRuntime) {

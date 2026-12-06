@@ -90,6 +90,11 @@ function Invoke-DumplingsTaskLoop {
   $Scheduler = $null
   $RunnerHookContext = $null
   $WorkerScopes = $null
+  $CoordinatorPluginLoad = $null
+  $CoordinatorPluginRuntime = $null
+  $CoordinatorPluginIds = @()
+  $CoordinatorPluginDirectories = @()
+  $CoordinatorPreloadedPaths = $null
   $Jobs = [Collections.Generic.List[object]]::new()
   $ActiveProcesses = [Collections.Generic.List[hashtable]]::new()
   $Failure = $null
@@ -117,27 +122,88 @@ function Invoke-DumplingsTaskLoop {
     $CachePath = $HostContext.CachePath
     $OutputPath = $HostContext.OutputPath
 
+    if ($HostContext['LoadedActivation'] -cne 'All') {
+      $CoordinatorSeeds = [Collections.Generic.List[object]]::new()
+      foreach ($PlanEntry in $PluginPlan.Entries) {
+        if (($PlanEntry.Activation ?? 'Eager') -ceq 'Host' -or -not $PlanEntry.Runtime) { continue }
+        if ([IO.File]::Exists($PlanEntry.Runtime) -and
+          ([IO.File]::ReadAllText($PlanEntry.Runtime) -cmatch '\$Context\.On\(\s*[''"](?:runner:starting|runner:stopping|worker:before-forced-stop)[''"]')) {
+          $CoordinatorSeeds.Add($PlanEntry)
+        }
+      }
+      if ($CoordinatorSeeds.Count -gt 0) {
+        $EntryById = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+        foreach ($PlanEntry in $PluginPlan.Entries) { $EntryById[$PlanEntry.Id] = $PlanEntry }
+        $NeededIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $Queue = [Collections.Generic.Queue[string]]::new()
+        foreach ($Seed in $CoordinatorSeeds) {
+          if ($NeededIds.Add($Seed.Id)) { $Queue.Enqueue($Seed.Id) }
+        }
+        while ($Queue.Count -gt 0) {
+          $Curr = $EntryById[$Queue.Dequeue()]
+          foreach ($Dep in $Curr.Requires) {
+            if ($EntryById.ContainsKey($Dep) -and $NeededIds.Add($Dep)) { $Queue.Enqueue($Dep) }
+          }
+        }
+        $CoordinatorEntries = @(foreach ($PlanEntry in $PluginPlan.Entries) {
+            if ($NeededIds.Contains($PlanEntry.Id)) { $PlanEntry }
+          })
+        $CoordinatorPluginDirectories = @($CoordinatorEntries | ForEach-Object { [IO.Path]::TrimEndingDirectorySeparator($_.Directory) + [IO.Path]::DirectorySeparatorChar })
+        $PathComparer = if ($IsWindows) { [StringComparer]::OrdinalIgnoreCase } else { [StringComparer]::Ordinal }
+        $CoordinatorPreloadedPaths = [Collections.Generic.HashSet[string]]::new($PathComparer)
+        foreach ($LoadedModule in (Get-Module)) {
+          if ($LoadedModule.Path) { $null = $CoordinatorPreloadedPaths.Add($LoadedModule.Path) }
+        }
+        $CoordinatorSubPlan = [pscustomobject]@{
+          PresetPath    = $PluginPlan.PresetPath
+          IncludedFiles = $PluginPlan.IncludedFiles
+          PatchPaths    = $PluginPlan.PatchPaths
+          Entries       = $CoordinatorEntries
+          Directories   = @($CoordinatorEntries | ForEach-Object Directory)
+          Rows          = $PluginPlan.Rows
+          Groups        = $PluginPlan.Groups
+          Instances     = $PluginPlan.Instances
+          Catalog       = $PluginPlan.Catalog
+          RowIndex      = $PluginPlan.RowIndex
+          TaskDefaults  = $PluginPlan.TaskDefaults
+        }
+        $CoordinatorSeedIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($Seed in $CoordinatorSeeds) { $null = $CoordinatorSeedIds.Add($Seed.Id) }
+        $CoordinatorNonSeedIds = @(foreach ($PlanEntry in $CoordinatorEntries) {
+            if (-not $CoordinatorSeedIds.Contains($PlanEntry.Id)) { $PlanEntry.Id }
+          })
+        $CoordinatorPluginLoad = . (Join-Path $CorePath 'Libraries/Import-DumplingsPluginLoadPlan.ps1') -Plan $CoordinatorSubPlan -Scope $RunScope -ActivationFilter Worker -AllowLazy $LazyPluginImport -SkipRuntimeIds $CoordinatorNonSeedIds -PassThru
+        if ($CoordinatorPluginLoad -and $CoordinatorPluginLoad.Runtime) {
+          $CoordinatorPluginRuntime = $CoordinatorPluginLoad.Runtime
+          $CoordinatorPluginIds = @($CoordinatorPluginLoad.Owners.Keys)
+        }
+      }
+    }
+
+    $IsInlineWorker = $ThrottleLimit -eq 1 -and $EffectiveIsolation -eq 'ThreadJob'
     $Context = [ordered]@{
-      RootPath               = $RootPath
-      CorePath               = $CorePath
-      ModulePath             = $ModulePath
-      PluginPlan             = $PluginPlan
-      Preference             = $HostContext.Preference
-      Secret                 = $HostContext.Secret
-      DefaultParameterValues = $HostContext.DefaultParameterValues
-      Storage                = $HostContext.Storage
-      CachePath              = $CachePath
-      OutputPath             = $OutputPath
-      Plan                   = $Plan
-      Scheduler              = $Scheduler
-      HookPlan               = $HookPlan
-      Performance            = $Performance
-      Registry               = $Registry
-      SourceBindings         = @{}
-      WorkerScopes           = $null
-      Tracker                = (Open-DumplingsWokTaskTracker)
-      IsParallel             = $ThrottleLimit -gt 1
-      LazyPluginImport       = $LazyPluginImport
+      RootPath                 = $RootPath
+      CorePath                 = $CorePath
+      ModulePath               = $ModulePath
+      PluginPlan               = $PluginPlan
+      Preference               = $HostContext.Preference
+      Secret                   = $HostContext.Secret
+      DefaultParameterValues   = $HostContext.DefaultParameterValues
+      Storage                  = $HostContext.Storage
+      CachePath                = $CachePath
+      OutputPath               = $OutputPath
+      Plan                     = $Plan
+      Scheduler                = $Scheduler
+      HookPlan                 = $HookPlan
+      Performance              = $Performance
+      Registry                 = $Registry
+      SourceBindings           = @{}
+      WorkerScopes             = $null
+      Tracker                  = (Open-DumplingsWokTaskTracker)
+      IsParallel               = $ThrottleLimit -gt 1
+      LazyPluginImport         = $LazyPluginImport
+      CoordinatorPluginRuntime = if ($IsInlineWorker) { $CoordinatorPluginRuntime } else { $null }
+      CoordinatorPluginIds     = if ($IsInlineWorker) { $CoordinatorPluginIds } else { @() }
     }
     $RunnerHookContext = [ordered]@{
       RootPath      = $RootPath
@@ -161,6 +227,9 @@ function Invoke-DumplingsTaskLoop {
     if ($Runtime) {
       PluginRuntime\Invoke-DumplingsPluginHook -Runtime $Runtime -Name 'task-loop:starting' -Context $RunnerHookContext
       PluginRuntime\Invoke-DumplingsPluginHook -Runtime $Runtime -Name 'runner:starting' -Context $RunnerHookContext
+    }
+    if ($CoordinatorPluginRuntime) {
+      PluginRuntime\Invoke-DumplingsPluginHook -Runtime $CoordinatorPluginRuntime -Name 'runner:starting' -Context $RunnerHookContext
     }
     ModuleHooks\Invoke-DumplingsModuleHook -Plan $HookPlan -Name RunnerStarting -Context $RunnerHookContext
 
@@ -284,6 +353,10 @@ function Invoke-DumplingsTaskLoop {
             Write-Log "$($Entry.WorkerName) timed out after ${EffectiveTimeout}s on task '$($Entry.TaskName)'; terminating process tree." -Level Warning
             if (-not $ForcedHookFired) {
               $ForcedHookFired = $true
+              if ($CoordinatorPluginRuntime) {
+                try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $CoordinatorPluginRuntime -Name 'worker:before-forced-stop' -Context $RunnerHookContext -Reverse }
+                catch { Write-Log "Forced-stop coordinator plugin hook failed: $_" -Level Warning }
+              }
               if ($Runtime) {
                 try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $Runtime -Name 'worker:before-forced-stop' -Context $RunnerHookContext -Reverse }
                 catch { Write-Log "Forced-stop plugin hook failed: $_" -Level Warning }
@@ -346,6 +419,10 @@ function Invoke-DumplingsTaskLoop {
     if ($RunnerHookContext) {
       $RunnerHookContext.RunningJobs = @($Jobs | Where-Object State -In Running, NotStarted)
       if ($RunnerHookContext.RunningJobs.Count) {
+        if ($CoordinatorPluginRuntime) {
+          try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $CoordinatorPluginRuntime -Name 'worker:before-forced-stop' -Context $RunnerHookContext -Reverse }
+          catch { Write-Log "Forced-stop coordinator plugin hook failed: $_" -Level Warning }
+        }
         if ($Runtime) {
           try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $Runtime -Name 'worker:before-forced-stop' -Context $RunnerHookContext -Reverse }
           catch { Write-Log "Forced-stop plugin hook failed: $_" -Level Warning }
@@ -380,11 +457,38 @@ function Invoke-DumplingsTaskLoop {
     if ($RunnerHookContext) {
       try { ModuleHooks\Invoke-DumplingsModuleHook -Plan $HookPlan -Name RunnerStopping -Context $RunnerHookContext }
       catch { Write-Log "Runner cleanup failed: $_" -Level Warning }
+      if ($CoordinatorPluginRuntime) {
+        try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $CoordinatorPluginRuntime -Name 'runner:stopping' -Context $RunnerHookContext -Reverse }
+        catch { Write-Log "Runner coordinator plugin cleanup failed: $_" -Level Warning }
+      }
       if ($Runtime) {
         try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $Runtime -Name 'runner:stopping' -Context $RunnerHookContext -Reverse }
         catch { Write-Log "Runner plugin cleanup failed: $_" -Level Warning }
         try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $Runtime -Name 'task-loop:stopping' -Context $RunnerHookContext -Reverse }
         catch { Write-Log "Task-loop plugin cleanup failed: $_" -Level Warning }
+      }
+    }
+    if ($CoordinatorPluginRuntime) {
+      try { $CoordinatorPluginRuntime.Dispose() } catch { Write-Log "Coordinator plugin runtime cleanup failed: $_" -Level Warning }
+    }
+    if ($CoordinatorPluginDirectories.Count -and $null -ne $CoordinatorPreloadedPaths) {
+      $PathComparer = if ($IsWindows) { [StringComparer]::OrdinalIgnoreCase } else { [StringComparer]::Ordinal }
+      $Comparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+      $Remaining = @(foreach ($LoadedModule in (Get-Module)) {
+          if (!$LoadedModule.Path -or $CoordinatorPreloadedPaths.Contains($LoadedModule.Path)) { continue }
+          foreach ($Directory in $CoordinatorPluginDirectories) {
+            if ($LoadedModule.Path.StartsWith($Directory, $Comparison)) { $LoadedModule; break }
+          }
+        })
+      while ($Remaining.Count) {
+        $Required = [Collections.Generic.HashSet[string]]::new($PathComparer)
+        foreach ($LoadedModule in $Remaining) {
+          foreach ($Dependency in $LoadedModule.RequiredModules) { $null = $Required.Add($Dependency.Path) }
+        }
+        $Consumers = @($Remaining.Where({ !$Required.Contains($_.Path) }))
+        if (!$Consumers.Count) { break }
+        $Consumers | Remove-Module -ErrorAction SilentlyContinue
+        $Remaining = @($Remaining.Where({ $Required.Contains($_.Path) }))
       }
     }
     Write-Progress -Id 0 -Activity Dumplings -Completed

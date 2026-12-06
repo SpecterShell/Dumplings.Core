@@ -57,7 +57,9 @@ try {
     TaskProviders\Initialize-DumplingsTaskProviders
     $TaskProvidersInitialized = $true
     $AllowLazy = if ($Context.Contains('LazyPluginImport')) { [bool]$Context.LazyPluginImport } else { $true }
-    $PluginLoad = . (Join-Path $Context.CorePath 'Libraries/Import-DumplingsPluginLoadPlan.ps1') -Plan $Context.PluginPlan -Scope $WorkerHookContext.Scope -ActivationFilter Worker -AllowLazy $AllowLazy -PassThru
+    $CoordinatorRuntime = if ($Context.Contains('CoordinatorPluginRuntime')) { $Context.CoordinatorPluginRuntime } else { $null }
+    $SkipRuntimeIds = if ($Context.Contains('CoordinatorPluginIds') -and $Context.CoordinatorPluginIds) { [string[]]@($Context.CoordinatorPluginIds) } else { @() }
+    $PluginLoad = . (Join-Path $Context.CorePath 'Libraries/Import-DumplingsPluginLoadPlan.ps1') -Plan $Context.PluginPlan -Scope $WorkerHookContext.Scope -ActivationFilter Worker -AllowLazy $AllowLazy -SkipRuntimeIds $SkipRuntimeIds -PassThru
     if ($PluginLoad.Runtime) {
       $WorkerHookContext.PluginRuntime = $PluginLoad.Runtime
       $WorkerHookContext.PluginRegistry = $PluginLoad.Runtime.Registry
@@ -66,6 +68,9 @@ try {
     }
   } finally {
     if ($Context.Performance) { $Context.Performance.Record('Imports', $StartedAt) }
+  }
+  if ($CoordinatorRuntime) {
+    PluginRuntime\Invoke-DumplingsPluginHook -Runtime $CoordinatorRuntime -Name 'worker:starting' -Context $WorkerHookContext
   }
   if ($WorkerHookContext.PluginRuntime) {
     PluginRuntime\Invoke-DumplingsPluginHook -Runtime $WorkerHookContext.PluginRuntime -Name 'worker:starting' -Context $WorkerHookContext
@@ -121,6 +126,9 @@ try {
         }
         $TaskHookContext.Task = $Task
         try {
+          if ($CoordinatorRuntime) {
+            PluginRuntime\Invoke-DumplingsPluginHook -Runtime $CoordinatorRuntime -Name 'task:before' -Context $TaskHookContext
+          }
           if ($WorkerHookContext.PluginRuntime) {
             PluginRuntime\Invoke-DumplingsPluginHook -Runtime $WorkerHookContext.PluginRuntime -Name 'task:before' -Context $TaskHookContext
           }
@@ -162,6 +170,15 @@ try {
               Write-Log "A worker plugin task-after hook failed: $_" -Level Error
             }
           }
+          if ($CoordinatorRuntime) {
+            try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $CoordinatorRuntime -Name 'task:after' -Context $TaskHookContext -Reverse }
+            catch {
+              $Task.InvocationSucceeded = $false
+              $Task.InvocationSkipped = $false
+              $TaskErrors.Add($_.Exception.Message)
+              Write-Log "A coordinator plugin task-after hook failed: $_" -Level Error
+            }
+          }
         }
       } finally {
         $Global:DumplingsSessionStorage.Remove('SourceBinding')
@@ -193,6 +210,10 @@ try {
           try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $WorkerHookContext.PluginRuntime -Name 'task:completed' -Context $TaskHookContext -Reverse }
           catch { Write-Log "Failed to run plugin task:completed hook: $_" -Level Warning }
         }
+        if ($CoordinatorRuntime) {
+          try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $CoordinatorRuntime -Name 'task:completed' -Context $TaskHookContext -Reverse }
+          catch { Write-Log "Failed to run coordinator plugin task:completed hook: $_" -Level Warning }
+        }
       }
       $null = $Context.Scheduler.Complete($WokName, $TaskName, $Outcome)
       if ($Context.Performance) { $Context.Performance.Record('TaskExecution', $StartedAt) }
@@ -217,6 +238,10 @@ try {
       if ($WorkerHookContext.PluginRuntime) {
         try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $WorkerHookContext.PluginRuntime -Name 'worker:stopping' -Context $WorkerHookContext -Reverse }
         catch { Write-Log "Failed to run plugin worker:stopping hook: $_" -Level Warning }
+      }
+      if ($CoordinatorRuntime) {
+        try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $CoordinatorRuntime -Name 'worker:stopping' -Context $WorkerHookContext -Reverse }
+        catch { Write-Log "Failed to run coordinator plugin worker:stopping hook: $_" -Level Warning }
       }
     } finally {
       try {
