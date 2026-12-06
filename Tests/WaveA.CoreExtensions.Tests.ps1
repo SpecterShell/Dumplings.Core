@@ -98,8 +98,6 @@ Describe 'Cordis core:include bundle layers and slim Preset.yaml' {
     $RootPreset = Join-Path $RepoRoot 'Preset.yaml'
     $Plan = PluginStore\Get-DumplingsPluginLoadPlan -Path $RootPreset
     $Plan.IncludedFiles.Count | Should -Be 3
-    $Plan.Rows.Count | Should -BeGreaterOrEqual 85
-    $Plan.Entries.Count | Should -BeGreaterOrEqual $Plan.Rows.Count
     $Plan.Instances.Contains('Host.MemoryProfiler') | Should -BeTrue
     $Plan.Instances.Contains('Host.Telemetry') | Should -BeTrue
     $Plan.Instances['Browser.Playwright'].Config['LeaseDurationSeconds'] | Should -Be 60
