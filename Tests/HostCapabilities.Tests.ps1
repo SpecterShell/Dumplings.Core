@@ -527,4 +527,114 @@ Export-ModuleMember -Function Get-LazyConfigurableValue
       Get-Module -Name LazyConfigurable | Remove-Module -ErrorAction SilentlyContinue
     }
   }
+
+  It 'auto-loads Lazy plugin commands and aliases on demand inside workers via CommandNotFoundAction' {
+    $null = New-HostCapFixturePlugin -Store $Store -Id 'Fixture.SimpleProvider' -Fields @{
+      Modules    = "@('SimpleProvider.psm1')"
+      Initialize = "'Initialize.ps1'"
+    } -Files @{
+      'SimpleProvider.psm1' = @'
+function Invoke-SimpleLazyBridge {
+  param ([string]$InputValue)
+  $Splat = @{ Value = $InputValue; Upper = $false }
+  Get-LazyWorkerInfo @Splat
+}
+Export-ModuleMember -Function Invoke-SimpleLazyBridge
+'@
+      'Initialize.ps1'      = @'
+class LazyProbeTask {
+  [string]$Name
+  [string]$Path
+  [Collections.IDictionary]$Config
+  [bool]$InvocationSucceeded = $false
+  [bool]$InvocationSkipped = $false
+  LazyProbeTask([Collections.IDictionary]$Properties) {
+    $this.Name = $Properties.Name
+    $this.Path = $Properties.Path
+    $this.Config = $Properties.Config
+  }
+  [void] Invoke() {
+    . (Join-Path $this.Path 'Script.ps1')
+    $this.InvocationSucceeded = $true
+  }
+  [void] Dispose() {}
+}
+'@
+    }
+    $null = New-HostCapFixturePlugin -Store $Store -Id 'Lazy.Used' -Fields @{
+      Activation = "'Lazy'"
+      Modules    = "@('LazyUsed.psm1')"
+      Runtime    = "'Runtime.ps1'"
+      Defaults   = "'Defaults.psd1'"
+    } -Files @{
+      'LazyUsed.psm1' = @'
+$Script:DumplingsPluginConfiguration = @{ Prefix = 'module-default' }
+function Get-LazyWorkerInfo {
+  param (
+    [string]$Value,
+    [switch]$Upper
+  )
+  $Out = "$($Script:DumplingsPluginConfiguration.Prefix):$Value"
+  if ($Upper) { $Out.ToUpperInvariant() } else { $Out }
+}
+Set-Alias -Name 'glwi' -Value 'Get-LazyWorkerInfo'
+Export-ModuleMember -Function @(
+  'Get-LazyWorkerInfo'
+) -Alias 'glwi'
+'@
+      'Defaults.psd1' = "@{ Prefix = 'preset-default' }"
+      'Runtime.ps1'   = 'New-DumplingsModuleConfigurationDefinition -ModulePath (Join-Path $PSScriptRoot "LazyUsed.psm1")'
+    }
+    $null = New-HostCapFixturePlugin -Store $Store -Id 'Lazy.Unused' -Fields @{
+      Activation = "'Lazy'"
+      Modules    = "@('LazyUnused.psm1')"
+    } -Files @{
+      'LazyUnused.psm1' = @'
+function Get-LazyUnusedSentinel { 'should-never-load' }
+Export-ModuleMember -Function Get-LazyUnusedSentinel
+'@
+    }
+
+    $Preset = Join-Path $Root 'Preset.yaml'
+    Set-Content -LiteralPath $Preset @'
+- { id: store, name: 'core:plugin-store', config: { path: Store } }
+- { id: provider, name: Fixture.SimpleProvider }
+- { id: used, name: Lazy.Used, config: { Prefix: 'cfg-prefix' } }
+- { id: unused, name: Lazy.Unused }
+'@
+    Set-Content -LiteralPath (Join-Path $Root 'Preference.yaml') "LazyPluginImport: true`nTimeout: 30"
+
+    $TasksRoot = Join-Path $Root 'Tasks'
+    $TaskDir = (New-Item -ItemType Directory -Path (Join-Path $TasksRoot 'Alpha') -Force).FullName
+    Set-Content -LiteralPath (Join-Path $TaskDir 'Config.yaml') 'Type: LazyProbeTask'
+    $OutputFile = Join-Path $Root 'result.txt'
+    Set-Content -LiteralPath (Join-Path $TaskDir 'Script.ps1') @"
+`$BeforeUsed = `$null -ne (Get-Module -Name LazyUsed)
+`$BeforeUnused = `$null -ne (Get-Module -Name LazyUnused)
+`$ViaModule = Invoke-SimpleLazyBridge -InputValue 'FromMod'
+`$ViaAlias = glwi -Value 'FromAlias' -Upper
+`$AfterUsed = `$null -ne (Get-Module -Name LazyUsed)
+`$AfterUnused = `$null -ne (Get-Module -Name LazyUnused)
+Set-Content -LiteralPath '$OutputFile' -Value "`$BeforeUsed|`$BeforeUnused|`$ViaModule|`$ViaAlias|`$AfterUsed|`$AfterUnused"
+"@
+
+    $OriginalCnf = $ExecutionContext.InvokeCommand.CommandNotFoundAction
+    Push-Location -LiteralPath $Root
+    try {
+      foreach ($RunSpec in @(
+          @{ Limit = 1; Isolation = 'ThreadJob' }
+          @{ Limit = 2; Isolation = 'ThreadJob' }
+          @{ Limit = 1; Isolation = 'Process' }
+        )) {
+        Remove-Item -LiteralPath $OutputFile -Force -ErrorAction SilentlyContinue
+        & (Join-Path $CoreRoot 'Index.ps1') -Name @('Alpha') -Path $TasksRoot -PresetPath $Preset -ThrottleLimit $RunSpec.Limit -WorkerIsolation $RunSpec.Isolation -EnableWrite $false -EnableMessage $false -EnableSubmit $false -Dry
+        (Get-Content -LiteralPath $OutputFile -Raw).Trim() | Should -BeExactly 'False|False|cfg-prefix:FromMod|CFG-PREFIX:FROMALIAS|True|False'
+        (Get-Module -Name LazyUsed) | Should -BeNullOrEmpty
+        (Get-Module -Name LazyUnused) | Should -BeNullOrEmpty
+        $ExecutionContext.InvokeCommand.CommandNotFoundAction | Should -Be $OriginalCnf
+      }
+    } finally {
+      Pop-Location
+    }
+  }
 }

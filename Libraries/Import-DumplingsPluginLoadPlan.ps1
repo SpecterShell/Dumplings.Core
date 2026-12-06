@@ -124,9 +124,52 @@ try {
     }
   }.GetNewClosure()
 
+  $DumplingsImportLazyCommands = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)
   foreach ($DumplingsImportEntry in $DumplingsImportFilteredEntries) {
     $DumplingsImportAct = $DumplingsImportEntry.Activation ?? 'Eager'
-    if ($DumplingsImportAllowLazy -and $DumplingsImportAct -ceq 'Lazy') { continue }
+    if ($DumplingsImportAllowLazy -and $DumplingsImportAct -ceq 'Lazy') {
+      foreach ($DumplingsImportLazyMod in $DumplingsImportEntry.Modules) {
+        if (-not [IO.File]::Exists($DumplingsImportLazyMod)) { continue }
+        if ($DumplingsImportLazyMod.EndsWith('.psd1', [StringComparison]::OrdinalIgnoreCase)) {
+          $DumplingsImportLazyMf = Import-PowerShellDataFile -LiteralPath $DumplingsImportLazyMod -ErrorAction Stop
+          foreach ($DumplingsImportExportKey in 'FunctionsToExport', 'AliasesToExport') {
+            if ($DumplingsImportLazyMf.ContainsKey($DumplingsImportExportKey)) {
+              foreach ($DumplingsImportExportName in @($DumplingsImportLazyMf[$DumplingsImportExportKey])) {
+                if ($DumplingsImportExportName -is [string] -and $DumplingsImportExportName -cmatch '^[A-Za-z][A-Za-z0-9_-]*$') {
+                  $null = $DumplingsImportLazyCommands.TryAdd($DumplingsImportExportName, $DumplingsImportEntry.Id)
+                }
+              }
+            }
+          }
+          continue
+        }
+        $DumplingsImportLazyText = [IO.File]::ReadAllText($DumplingsImportLazyMod)
+        $DumplingsImportExportIdx = $DumplingsImportLazyText.IndexOf('Export-ModuleMember', [StringComparison]::OrdinalIgnoreCase)
+        if ($DumplingsImportExportIdx -ge 0) {
+          $DumplingsImportExportSlice = $DumplingsImportLazyText.Substring($DumplingsImportExportIdx)
+          foreach ($DumplingsImportMatch in [regex]::Matches($DumplingsImportExportSlice, '(?ms)^\s*Export-ModuleMember\b(?:[^;\r\n(]|\([^)]*\)|`\r?\n)*')) {
+            $DumplingsImportStmt = $DumplingsImportMatch.Value
+            foreach ($DumplingsImportFlag in 'Function', 'Alias') {
+              $DumplingsImportFm = [regex]::Match($DumplingsImportStmt, "(?ms)-$DumplingsImportFlag\s+(?<Val>@?\([^)]*\)|.+?)(?=\s+-(?:Function|Alias|Variable|Cmdlet)\b|$)")
+              if ($DumplingsImportFm.Success) {
+                $DumplingsImportRaw = $DumplingsImportFm.Groups['Val'].Value -replace '`', ''
+                foreach ($DumplingsImportTok in ($DumplingsImportRaw -split '[,\s@()\r\n]+')) {
+                  $DumplingsImportClean = $DumplingsImportTok.Trim("'", '"')
+                  if ($DumplingsImportClean -cmatch '^[A-Za-z][A-Za-z0-9_-]*$') {
+                    $null = $DumplingsImportLazyCommands.TryAdd($DumplingsImportClean, $DumplingsImportEntry.Id)
+                  }
+                }
+              }
+            }
+          }
+        } else {
+          foreach ($DumplingsImportFnMatch in [regex]::Matches($DumplingsImportLazyText, '(?m)^function\s+([A-Za-z][A-Za-z0-9_-]*)\b')) {
+            $null = $DumplingsImportLazyCommands.TryAdd($DumplingsImportFnMatch.Groups[1].Value, $DumplingsImportEntry.Id)
+          }
+        }
+      }
+      continue
+    }
     # Load in caller scope so initializer-defined classes and functions remain visible to callers.
     if (!$DumplingsImportLoadedSet.Add($DumplingsImportEntry.Id)) { continue }
     foreach ($DumplingsImportModule in $DumplingsImportEntry.Modules) {
@@ -260,6 +303,7 @@ try {
       LoadedPlugins = $DumplingsImportLoadedSet
       LoadedModules = $DumplingsImportLoadedModules
       LoadPlugin    = $DumplingsImportLoadOne
+      LazyCommands  = $DumplingsImportLazyCommands
     }
   }
 } finally {
@@ -268,6 +312,10 @@ try {
   DumplingsImportHostServices, DumplingsImportActivation, DumplingsImportAllowLazy, DumplingsImportSkipRuntimeIds, DumplingsImportSkipSet,
   DumplingsImportEntry, DumplingsImportEntryById, DumplingsImportLoadedSet, DumplingsImportLoadedModules,
   DumplingsImportPathComparer, DumplingsImportDeferredConfigs, DumplingsImportDeferredOwners,
+  DumplingsImportLazyCommands, DumplingsImportLazyMod, DumplingsImportLazyMf, DumplingsImportExportKey,
+  DumplingsImportExportName, DumplingsImportLazyText, DumplingsImportExportIdx, DumplingsImportExportSlice,
+  DumplingsImportMatch, DumplingsImportStmt, DumplingsImportFlag, DumplingsImportFm, DumplingsImportRaw,
+  DumplingsImportTok, DumplingsImportClean, DumplingsImportFnMatch,
   DumplingsImportEffectiveActivation, DumplingsImportIsDeferredLazy, DumplingsImportPrevLazyCtx,
   DumplingsImportAllowedMods, DumplingsImportModPath,
   DumplingsImportSelectedIds, DumplingsImportQueue, DumplingsImportAct, DumplingsImportInclude,

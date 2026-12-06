@@ -43,6 +43,8 @@ foreach ($LoadedModule in (Get-Module)) {
 }
 $TaskProvidersInitialized = $false
 $PluginLoad = $null
+$HasLazyCommandHook = $false
+$PreviousCommandNotFoundAction = $null
 try {
   $WorkerHookContext.Scope = $Context.WorkerScopes.CreateChild($WokName)
   $StartedAt = [Diagnostics.Stopwatch]::GetTimestamp()
@@ -65,6 +67,32 @@ try {
       $WorkerHookContext.PluginRegistry = $PluginLoad.Runtime.Registry
       $Global:DumplingsSessionStorage.PluginRuntime = $WorkerHookContext.PluginRuntime
       $Global:DumplingsSessionStorage.PluginRegistry = $WorkerHookContext.PluginRegistry
+    }
+    if ($PluginLoad.LazyCommands -and $PluginLoad.LazyCommands.Count -gt 0 -and $PluginLoad.LoadPlugin) {
+      $PreviousCommandNotFoundAction = $ExecutionContext.InvokeCommand.CommandNotFoundAction
+      $LazyCommandMap = $PluginLoad.LazyCommands
+      $LazyPluginLoader = $PluginLoad.LoadPlugin
+      $LazyResolving = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+      $PriorCnf = $PreviousCommandNotFoundAction
+      $ExecutionContext.InvokeCommand.CommandNotFoundAction = {
+        param($CommandName, $EventArgs)
+        $TargetPluginId = $null
+        if (-not [string]::IsNullOrEmpty($CommandName) -and $LazyCommandMap.TryGetValue($CommandName, [ref]$TargetPluginId) -and $LazyResolving.Add($CommandName)) {
+          try {
+            & $LazyPluginLoader $TargetPluginId
+            $Resolved = Get-Command -Name $CommandName -CommandType Function, Alias -ErrorAction Ignore | Select-Object -First 1
+            if ($Resolved) {
+              $EventArgs.Command = $Resolved
+              $EventArgs.StopSearch = $true
+              return
+            }
+          } finally {
+            $null = $LazyResolving.Remove($CommandName)
+          }
+        }
+        if ($null -ne $PriorCnf) { & $PriorCnf $CommandName $EventArgs }
+      }.GetNewClosure()
+      $HasLazyCommandHook = $true
     }
   } finally {
     if ($Context.Performance) { $Context.Performance.Record('Imports', $StartedAt) }
@@ -244,6 +272,9 @@ try {
         catch { Write-Log "Failed to run coordinator plugin worker:stopping hook: $_" -Level Warning }
       }
     } finally {
+      if ($HasLazyCommandHook) {
+        $ExecutionContext.InvokeCommand.CommandNotFoundAction = $PreviousCommandNotFoundAction
+      }
       try {
         if ($PluginLoad -and $PluginLoad.Runtime) {
           $PluginLoad.Runtime.Dispose()
