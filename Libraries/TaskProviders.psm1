@@ -4,6 +4,7 @@ Import-Module (Join-Path $PSScriptRoot 'Execution.psm1') -Scope Local -ErrorActi
 Import-Module (Join-Path $PSScriptRoot 'Completion.psm1') -Scope Local -ErrorAction Stop
 
 $Script:TaskProviders = $null
+$Script:TaskProviderSnapshots = $null
 
 function Get-DumplingsTaskProviderName {
   <#
@@ -54,6 +55,7 @@ function Initialize-DumplingsTaskProviders {
   param ()
   if ($null -ne $Script:TaskProviders) { throw 'The task provider registry is already active in this runspace.' }
   $Script:TaskProviders = [Collections.Generic.Dictionary[string, scriptblock]]::new([StringComparer]::OrdinalIgnoreCase)
+  $Script:TaskProviderSnapshots = [Collections.Generic.Dictionary[string, scriptblock]]::new([StringComparer]::OrdinalIgnoreCase)
 }
 
 function Clear-DumplingsTaskProviders {
@@ -64,6 +66,7 @@ function Clear-DumplingsTaskProviders {
   [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseSingularNouns', '', Justification = 'Clears the registry of task providers.')]
   param ()
   $Script:TaskProviders = $null
+  $Script:TaskProviderSnapshots = $null
 }
 
 function Register-DumplingsTaskProvider {
@@ -74,12 +77,16 @@ function Register-DumplingsTaskProvider {
     Type name specified by the task's configuration (Config.yaml Type field).
   .PARAMETER Create
     Scriptblock that accepts one Name, Path, Config dictionary and returns one task context.
+  .PARAMETER Snapshot
+    Optional scriptblock that accepts a completed task context and returns a dictionary of
+    additional detached summary fields to include on New-DumplingsTaskSnapshot output.
   .PARAMETER IfActive
     Skip registration when the registry is inactive, for standalone plugin imports.
   #>
   param (
     [Parameter(Mandatory)][ValidateNotNullOrWhiteSpace()][string]$Name,
     [Parameter(Mandatory)][scriptblock]$Create,
+    [scriptblock]$Snapshot,
     [switch]$IfActive
   )
   if ($null -eq $Script:TaskProviders) {
@@ -87,6 +94,7 @@ function Register-DumplingsTaskProvider {
     throw 'Task providers can only register in an initialized worker or standalone registry.'
   }
   if (!$Script:TaskProviders.TryAdd($Name, $Create)) { throw "A task provider for '$Name' is already registered in this runspace." }
+  if ($null -ne $Snapshot) { $Script:TaskProviderSnapshots[$Name] = $Snapshot }
 }
 
 function Get-TaskContextValue ($Task, [string]$Name) {
@@ -232,6 +240,17 @@ function New-DumplingsTaskSnapshot {
   }
   $Snapshot.InvocationSucceeded = [bool]$Task.InvocationSucceeded
   $Snapshot.InvocationSkipped = [bool]$Task.InvocationSkipped
+  if ($null -ne $Script:TaskProviderSnapshots) {
+    $SnapshotHandler = $null
+    if ($Script:TaskProviderSnapshots.TryGetValue($Type, [ref]$SnapshotHandler) -and $null -ne $SnapshotHandler) {
+      $Extra = & $SnapshotHandler $Task
+      if ($Extra -is [Collections.IDictionary]) {
+        foreach ($Entry in $Extra.GetEnumerator()) {
+          $Snapshot[[string]$Entry.Key] = Copy-TaskSnapshotValue $Entry.Value
+        }
+      }
+    }
+  }
   [pscustomobject]$Snapshot
 }
 

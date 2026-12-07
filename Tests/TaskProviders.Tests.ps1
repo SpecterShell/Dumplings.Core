@@ -231,6 +231,33 @@ $Context.Logs.Add('fixture')
     $result.CurrentState.Version.PSObject.Properties['PSPath'] | Should -BeNullOrEmpty
   }
 
+  It 'merges optional provider Snapshot callback fields into detached task snapshots' {
+    Import-Module (Join-Path $CoreRoot 'Libraries/TaskProviders.psm1') -Scope Local
+    Initialize-DumplingsTaskProviders
+    try {
+      Register-DumplingsTaskProvider -Name CustomVersionTask -Create { param($p) $p } -Snapshot {
+        param($task)
+        [ordered]@{
+          Version        = $task.CurrentState.Version
+          RealVersion    = $task.CurrentState.RealVersion
+          PackageVersion = $task.CurrentState.RealVersion ?? $task.CurrentState.Version
+        }
+      }
+      $task = [pscustomobject]@{
+        Name                = 'Vendor.App'
+        CurrentState        = [ordered]@{ Version = 'v1.2'; RealVersion = '1.2.0.0' }
+        InvocationSucceeded = $true
+        InvocationSkipped   = $false
+      }
+      $snap = New-DumplingsTaskSnapshot -Task $task -Type 'CustomVersionTask'
+      $snap.Version | Should -BeExactly 'v1.2'
+      $snap.RealVersion | Should -BeExactly '1.2.0.0'
+      $snap.PackageVersion | Should -BeExactly '1.2.0.0'
+    } finally {
+      Clear-DumplingsTaskProviders
+    }
+  }
+
   It 'fails explicitly when a built-in task provider is missing, even if a legacy class exists' {
     if ($Missing) { Set-ItResult -Skipped -Because "Missing offline prerequisites: $Missing"; return }
     $Root = Join-Path $TestDrive 'missing provider'
