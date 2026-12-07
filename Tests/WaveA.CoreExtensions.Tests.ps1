@@ -96,6 +96,10 @@ Describe 'Cordis core:include bundle layers and slim Preset.yaml' {
 
   It 'composes the repository slim Preset.yaml across Presets/ bundles cleanly' {
     $RootPreset = Join-Path $RepoRoot 'Preset.yaml'
+    if (-not (Test-Path -LiteralPath $RootPreset -PathType Leaf)) {
+      Set-ItResult -Skipped -Because 'Standalone Dumplings.Core checkout does not include the parent repository Preset.yaml.'
+      return
+    }
     $Plan = PluginStore\Get-DumplingsPluginLoadPlan -Path $RootPreset
     $Plan.IncludedFiles.Count | Should -Be 3
     $Plan.Instances.Contains('Host.Telemetry') | Should -BeTrue

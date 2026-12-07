@@ -1,0 +1,64 @@
+name: Core CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+        - windows-2025
+        - ubuntu-24.04
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - name: Configure cache environment
+      run: |
+        $asm = Join-Path $env:RUNNER_TEMP 'DumplingsAssemblyCache'
+        $mods = Join-Path $env:RUNNER_TEMP 'DumplingsCoreModules'
+        "DUMPLINGS_ASSEMBLY_CACHE=$asm" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8NoBOM -Append
+        "PSModulePath=$mods$([IO.Path]::PathSeparator)$($env:PSModulePath)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8NoBOM -Append
+    - id: modules
+      uses: actions/cache@v6
+      with:
+        path: ${{ runner.temp }}/DumplingsCoreModules
+        key: dumplings-core-mods-v1-${{ runner.os }}-${{ runner.arch }}-yaml-0.4.12-pester-6.3.0
+    - name: Restore PowerShell modules
+      if: steps.modules.outputs.cache-hit != 'true'
+      run: |
+        $path = New-Item -ItemType Directory -Force (Join-Path $env:RUNNER_TEMP 'DumplingsCoreModules')
+        Save-PSResource -Name powershell-yaml -Version 0.4.12 -Repository PSGallery -Path $path -TrustRepository -ErrorAction Stop
+        Save-PSResource -Name Pester -Version 6.3.0 -Repository PSGallery -Path $path -TrustRepository -ErrorAction Stop
+    - name: Cache compiled C# assemblies
+      uses: actions/cache@v6
+      with:
+        path: ${{ runner.temp }}/DumplingsAssemblyCache
+        key: dumplings-core-asm-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Assets/*.cs') }}
+        restore-keys: |
+          dumplings-core-asm-v1-${{ runner.os }}-${{ runner.arch }}-
+    - name: Run Core test suite
+      run: |
+        Import-Module Pester -RequiredVersion 6.3.0 -ErrorAction Stop
+        $cfg = New-PesterConfiguration
+        $cfg.Run.Path = @('./Tests')
+        $cfg.Run.Exit = $true
+        $cfg.Output.Verbosity = 'Detailed'
+        $cfg.TestResult.Enabled = $false
+        Invoke-Pester -Configuration $cfg
+    - name: Check whitespace
+      run: git diff --check

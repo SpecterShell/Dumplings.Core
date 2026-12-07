@@ -227,9 +227,13 @@ namespace Dumplings.Core.Tests
 
 Describe 'Utilities/Testing TabExpansion2 completion' {
   It 'completes Invoke-Regression.ps1 -Component and -Container' {
+    $RegPath = Join-Path $Script:RepoRoot 'Utilities/Testing/Invoke-Regression.ps1'
+    if (-not (Test-Path -LiteralPath $RegPath -PathType Leaf)) {
+      Set-ItResult -Skipped -Because 'Standalone Dumplings.Core checkout does not include parent Utilities/Testing scripts.'
+      return
+    }
     Push-Location -LiteralPath $Script:RepoRoot
     try {
-      $RegPath = Join-Path $Script:RepoRoot 'Utilities/Testing/Invoke-Regression.ps1'
       $CompCmd = "& '$RegPath' -Component "
       $CompMatches = (TabExpansion2 -inputScript $CompCmd -cursorColumn $CompCmd.Length).CompletionMatches
       @($CompMatches.CompletionText) | Should -Contain 'Core'
@@ -244,9 +248,13 @@ Describe 'Utilities/Testing TabExpansion2 completion' {
   }
 
   It 'completes Measure-Dumplings.ps1 -Scenario and -ParserCommand' {
+    $MeasurePath = Join-Path $Script:RepoRoot 'Utilities/Testing/Measure-Dumplings.ps1'
+    if (-not (Test-Path -LiteralPath $MeasurePath -PathType Leaf)) {
+      Set-ItResult -Skipped -Because 'Standalone Dumplings.Core checkout does not include parent Utilities/Testing scripts.'
+      return
+    }
     Push-Location -LiteralPath $Script:RepoRoot
     try {
-      $MeasurePath = Join-Path $Script:RepoRoot 'Utilities/Testing/Measure-Dumplings.ps1'
       $ScenCmd = "& '$MeasurePath' -Scenario Par"
       $ScenMatches = (TabExpansion2 -inputScript $ScenCmd -cursorColumn $ScenCmd.Length).CompletionMatches
       @($ScenMatches.CompletionText) | Should -Contain 'Parser'
