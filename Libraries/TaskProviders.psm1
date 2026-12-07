@@ -146,14 +146,20 @@ function New-DumplingsProviderTask {
     throw "Task provider '$Name' must return exactly one task context dictionary or PSCustomObject."
   }
   $Task = $Contexts[0]
-  if ((Get-TaskContextValue $Task Name) -cne $Properties['Name'] -or (Get-TaskContextValue $Task Path) -cne $Properties['Path'] -or
+  $ExpectedPath = $Properties['Path']
+  $ActualPath = Get-TaskContextValue $Task Path
+  $PathMatches = if ([string]::IsNullOrEmpty($ExpectedPath)) { [string]::IsNullOrEmpty($ActualPath) } else { $ActualPath -ceq $ExpectedPath }
+  if ((Get-TaskContextValue $Task Name) -cne $Properties['Name'] -or -not $PathMatches -or
     (Get-TaskContextValue $Task Config) -isnot [Collections.IDictionary] -or
     (Get-TaskContextValue $Task InvocationSucceeded) -isnot [bool] -or (Get-TaskContextValue $Task InvocationSkipped) -isnot [bool]) {
     throw "Task provider '$Name' must return the requested Name and Path, a Config dictionary, and Boolean invocation flags."
   }
   $ScriptPath = Get-TaskContextValue $Task ScriptPath
-  if ($ScriptPath -isnot [string] -or ![IO.Path]::IsPathFullyQualified($ScriptPath) -or !(Test-Path -LiteralPath $ScriptPath -PathType Leaf)) {
-    throw "Task provider '$Name' must return the absolute path of an existing script for '$($Task.Name)'."
+  $ScriptText = Get-TaskContextValue $Task ScriptText
+  $HasValidScriptFile = $ScriptPath -is [string] -and -not [string]::IsNullOrWhiteSpace($ScriptPath) -and [IO.Path]::IsPathFullyQualified($ScriptPath) -and (Test-Path -LiteralPath $ScriptPath -PathType Leaf)
+  $HasValidScriptText = $ScriptText -is [string] -and -not [string]::IsNullOrWhiteSpace($ScriptText)
+  if (-not $HasValidScriptFile -and -not $HasValidScriptText) {
+    throw "Task provider '$Name' must return either the absolute path of an existing script or non-empty ScriptText for '$($Task.Name)'."
   }
   return $Task
 }
@@ -179,7 +185,17 @@ function Invoke-DumplingsProviderTask {
     return
   }
   Write-Log 'Run!'
-  $null = & $Task.ScriptPath -Context $Task
+  $ScriptPath = Get-TaskContextValue $Task ScriptPath
+  if ($ScriptPath -is [string] -and -not [string]::IsNullOrWhiteSpace($ScriptPath)) {
+    $null = & $ScriptPath -Context $Task
+  } else {
+    $ScriptText = Get-TaskContextValue $Task ScriptText
+    if ($ScriptText -isnot [string] -or [string]::IsNullOrWhiteSpace($ScriptText)) {
+      throw "Task '$($Task.Name)' has neither a ScriptPath nor ScriptText to invoke."
+    }
+    $Compiled = [scriptblock]::Create($ScriptText)
+    $null = & $Compiled -Context $Task
+  }
   $Task.InvocationSucceeded = $true
 }
 
@@ -202,7 +218,15 @@ function New-DumplingsTaskSnapshot {
   [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Copies task data in memory without changing state.')]
   param ([Parameter(Mandatory)]$Task, [Parameter(Mandatory)][string]$Type)
 
-  $Snapshot = [ordered]@{ Name = [string]$Task.Name; Type = $Type; Path = [string]$Task.Path; ScriptPath = [string]$Task.ScriptPath }
+  $RawPath = Get-TaskContextValue $Task Path
+  $RawScriptPath = Get-TaskContextValue $Task ScriptPath
+  $Snapshot = [ordered]@{
+    Name       = [string]$Task.Name
+    Type       = $Type
+    Path       = if ($null -ne $RawPath) { [string]$RawPath } else { $null }
+    ScriptPath = if ($null -ne $RawScriptPath) { [string]$RawScriptPath } else { $null }
+    IsDynamic  = [bool](Get-TaskContextValue $Task IsDynamic)
+  }
   foreach ($Name in 'Config', 'LastState', 'CurrentState', 'Status', 'Logs', 'WrittenStatePath') {
     $Snapshot[$Name] = Copy-TaskSnapshotValue (Get-TaskContextValue $Task $Name)
   }

@@ -22,30 +22,39 @@ namespace Dumplings.Core
     public sealed class ReadyTaskScheduler
     {
         private readonly object gate = new object();
-        private readonly string[] names;
+        private readonly List<string> names;
         private readonly Dictionary<string, int> indices = new Dictionary<string, int>(StringComparer.Ordinal);
-        private readonly List<int>[] children;
-        private readonly int[] remaining;
+        private readonly Dictionary<string, int> depths = new Dictionary<string, int>(StringComparer.Ordinal);
+        private readonly List<List<int>> children;
+        private readonly List<int> remaining;
         private readonly SortedSet<int> ready = new SortedSet<int>();
         private readonly Dictionary<string, string> owners = new Dictionary<string, string>(StringComparer.Ordinal);
         private int completed;
+        private int dynamicTaskCount;
         private bool cancelled;
+        public int MaxDynamicTasks { get; set; } = 1024;
+        public int MaxDynamicDepth { get; set; } = 4;
         public ConcurrentDictionary<string, string> States { get; } = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
         public int CompletedCount { get { lock (gate) return completed; } }
-        public int Count => names.Length;
+        public int DynamicTaskCount { get { lock (gate) return dynamicTaskCount; } }
+        public int Count { get { lock (gate) return names.Count; } }
 
         public ReadyTaskScheduler(string[] taskNames, IDictionary dependencies)
         {
-            names = (string[])taskNames.Clone();
-            children = new List<int>[names.Length];
-            remaining = new int[names.Length];
-            for (int i = 0; i < names.Length; i++)
+            names = new List<string>(taskNames.Length);
+            children = new List<List<int>>(taskNames.Length);
+            remaining = new List<int>(taskNames.Length);
+            for (int i = 0; i < taskNames.Length; i++)
             {
-                indices.Add(names[i], i);
-                children[i] = new List<int>();
-                States[names[i]] = "Pending";
+                string name = taskNames[i];
+                names.Add(name);
+                indices.Add(name, i);
+                depths[name] = 0;
+                children.Add(new List<int>());
+                remaining.Add(0);
+                States[name] = "Pending";
             }
-            for (int i = 0; i < names.Length; i++)
+            for (int i = 0; i < names.Count; i++)
             {
                 var seen = new HashSet<string>(StringComparer.Ordinal);
                 foreach (string dependency in (IEnumerable)dependencies[names[i]])
@@ -58,7 +67,7 @@ namespace Dumplings.Core
                 if (remaining[i] == 0) ready.Add(i);
             }
             // Reject cycles even for direct callers that bypass the PowerShell planner.
-            var counts = (int[])remaining.Clone();
+            var counts = remaining.ToArray();
             var check = new Queue<int>(ready);
             int visited = 0;
             while (check.Count > 0)
@@ -67,7 +76,69 @@ namespace Dumplings.Core
                 visited++;
                 foreach (int child in children[current]) if (--counts[child] == 0) check.Enqueue(child);
             }
-            if (visited != names.Length) throw new ArgumentException("The task dependency graph contains a cycle.");
+            if (visited != names.Count) throw new ArgumentException("The task dependency graph contains a cycle.");
+        }
+
+        public int GetDepth(string taskName)
+        {
+            if (string.IsNullOrEmpty(taskName)) return 0;
+            lock (gate) return depths.TryGetValue(taskName, out int depth) ? depth : 0;
+        }
+
+        public void Enqueue(string name, string[] dependencies = null, string parentTask = null)
+        {
+            if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Dynamic task name must be a non-empty string.", nameof(name));
+            lock (gate)
+            {
+                if (cancelled) throw new InvalidOperationException("Cannot enqueue a dynamic task after the scheduler has been cancelled.");
+                if (indices.ContainsKey(name)) throw new InvalidOperationException("A task named '" + name + "' is already scheduled.");
+                if (dynamicTaskCount >= MaxDynamicTasks) throw new InvalidOperationException("Dynamic task limit (" + MaxDynamicTasks + ") exceeded.");
+
+                int depth = (!string.IsNullOrEmpty(parentTask) && depths.TryGetValue(parentTask, out int parentDepth))
+                    ? parentDepth + 1
+                    : 1;
+                if (depth > MaxDynamicDepth) throw new InvalidOperationException("Dynamic task spawn depth limit (" + MaxDynamicDepth + ") exceeded for '" + name + "'.");
+
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                var pendingParents = new List<int>();
+                bool blocked = false;
+                if (dependencies != null)
+                {
+                    for (int i = 0; i < dependencies.Length; i++)
+                    {
+                        string dep = dependencies[i];
+                        if (string.IsNullOrWhiteSpace(dep) || !seen.Add(dep)) continue;
+                        if (!indices.TryGetValue(dep, out int parentIdx))
+                            throw new ArgumentException("Missing dependency: " + dep, nameof(dependencies));
+                        string depState = States[dep];
+                        if (depState == "Succeeded") continue;
+                        if (depState == "Pending" || depState == "Running") pendingParents.Add(parentIdx);
+                        else blocked = true;
+                    }
+                }
+
+                int index = names.Count;
+                names.Add(name);
+                indices.Add(name, index);
+                depths[name] = depth;
+                children.Add(new List<int>());
+                remaining.Add(blocked ? 0 : pendingParents.Count);
+                dynamicTaskCount++;
+
+                if (blocked)
+                {
+                    States[name] = "Blocked";
+                    completed++;
+                }
+                else
+                {
+                    States[name] = "Pending";
+                    for (int i = 0; i < pendingParents.Count; i++) children[pendingParents[i]].Add(index);
+                    if (pendingParents.Count == 0) ready.Add(index);
+                }
+
+                Monitor.PulseAll(gate);
+            }
         }
 
         public string TryAcquire(string worker)
@@ -75,7 +146,7 @@ namespace Dumplings.Core
             lock (gate)
             {
                 if (owners.ContainsKey(worker)) throw new InvalidOperationException("Worker already owns a task.");
-                if (cancelled || completed >= names.Length || ready.Count == 0) return null;
+                if (cancelled || completed >= names.Count || ready.Count == 0) return null;
                 int index = ready.Min;
                 ready.Remove(index);
                 string name = names[index];
@@ -90,7 +161,7 @@ namespace Dumplings.Core
             lock (gate)
             {
                 if (owners.ContainsKey(worker)) throw new InvalidOperationException("Worker already owns a task.");
-                while (!cancelled && completed < names.Length)
+                while (!cancelled && completed < names.Count)
                 {
                     if (ready.Count > 0)
                     {

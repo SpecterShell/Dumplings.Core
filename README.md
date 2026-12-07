@@ -98,6 +98,8 @@ Runtime callbacks can call `$Context.GetConfigDirectory('/Path')` to resolve a p
 
 Declare dependencies in `Config.yaml`. Neither a name beginning with `#` nor access to shared storage creates an edge. See [shared vendor data](https://github.com/SpecterShell/Dumplings/blob/HEAD/.agents/skills/author-dumplings-task/references/task/dependencies-and-providers.md#share-vendor-data-explicitly) for the scheduled provider pattern.
 
+Running tasks can also dynamically enqueue in-memory child tasks via `Add-DumplingsTask -Name <id> -Type <provider> -Config <dict> -ScriptBlock { param($Context) ... } [-Data <obj>] [-InitialState <dict>] [-LastState <dict>] [-DependsOn <names>]`. Script text is recompiled inside the executing worker and payloads are deep-copied, so dynamically spawned tasks run safely across `ThreadJob` and `Process` workers with bounded depth and count limits (`MaxDynamicDepth`, `MaxDynamicTasks`).
+
 ## Measurements
 
 Use `-MeasurePerformance` to collect Core's built-in `Startup`, `Planning`, `Imports`, `TaskExecution`, `QueueWait`, and `Shutdown` durations (plus any bounded stages registered by plugins via `RegisterStage(...)`) when those stages execute. Measurements contain aggregate counts and elapsed milliseconds, never task names, URLs, tokens, exception messages or request bodies. The switch does not enable submission, messaging or state writes.

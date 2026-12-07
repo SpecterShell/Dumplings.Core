@@ -158,4 +158,76 @@ function Copy-DumplingsTaskConfiguration {
   return $Result
 }
 
-Export-ModuleMember -Function Initialize-DumplingsYamlFast, Read-DumplingsYamlDocument, New-DumplingsTaskScheduler, New-DumplingsPerformanceRecorder, New-DumplingsTaskObserverRegistry, Export-DumplingsPerformance, Copy-DumplingsTaskConfiguration
+function Add-DumplingsTask {
+  <#
+  .SYNOPSIS
+    Dynamically enqueue an in-memory task into the active run's scheduler.
+  .DESCRIPTION
+    Spawns a detached, in-memory task that runs on an available worker with its own
+    resource scope, lifecycle hooks, timeout/telemetry tracking, and isolated data copies.
+    ScriptBlock source text is stored as plain text and compiled fresh in the executing
+    worker runspace so it is safe across ThreadJob and Process workers.
+  .PARAMETER Name
+    Unique task name within the current run.
+  .PARAMETER Type
+    Registered task provider name (sets Config.Type when not already present).
+  .PARAMETER Config
+    Optional task configuration dictionary (deep-copied).
+  .PARAMETER ScriptBlock
+    In-memory script body accepting param($Context). Its source text is recompiled in the executing worker.
+  .PARAMETER Script
+    Alternative plain-text script body accepting param($Context).
+  .PARAMETER Data
+    Optional detached payload dictionary or value passed to the spawned task context.
+  .PARAMETER InitialState
+    Optional detached initial current-state dictionary passed to the task provider.
+  .PARAMETER LastState
+    Optional detached prior-state dictionary passed to the task provider.
+  .PARAMETER DependsOn
+    Optional task names that must succeed before the spawned task becomes ready.
+  #>
+  [CmdletBinding(DefaultParameterSetName = 'ScriptBlock')]
+  param (
+    [Parameter(Mandatory)][ValidateNotNullOrWhiteSpace()][string]$Name,
+    [ValidateNotNullOrWhiteSpace()][string]$Type,
+    [Collections.IDictionary]$Config = @{},
+    [Parameter(Mandatory, ParameterSetName = 'ScriptBlock')][scriptblock]$ScriptBlock,
+    [Parameter(Mandatory, ParameterSetName = 'ScriptText')][ValidateNotNullOrWhiteSpace()][string]$Script,
+    [AllowNull()]$Data,
+    [Collections.IDictionary]$InitialState,
+    [Collections.IDictionary]$LastState,
+    [string[]]$DependsOn = @()
+  )
+
+  $Session = Get-Variable -Name DumplingsSessionStorage -Scope Global -ValueOnly -ErrorAction Ignore
+  if ($null -eq $Session -or -not $Session.Contains('TaskSpawner') -or $null -eq $Session['TaskSpawner']) {
+    throw 'Add-DumplingsTask can only be called while executing inside an active Dumplings worker task.'
+  }
+
+  $ConfigCopy = Copy-DumplingsTaskConfiguration $Config
+  if ($null -eq $ConfigCopy) { $ConfigCopy = [ordered]@{} }
+  if (-not [string]::IsNullOrWhiteSpace($Type)) {
+    $ConfigCopy['Type'] = $Type
+  } elseif (-not $ConfigCopy.Contains('Type') -or [string]::IsNullOrWhiteSpace([string]$ConfigCopy['Type'])) {
+    throw "Dynamic task '$Name' requires -Type or Config.Type."
+  }
+
+  $ScriptText = if ($PSCmdlet.ParameterSetName -eq 'ScriptBlock') { $ScriptBlock.ToString() } else { $Script }
+  if ([string]::IsNullOrWhiteSpace($ScriptText)) {
+    throw "Dynamic task '$Name' requires a non-empty script body."
+  }
+
+  $Descriptor = [ordered]@{
+    Name         = $Name
+    Config       = $ConfigCopy
+    ScriptText   = $ScriptText
+    Data         = if ($PSBoundParameters.ContainsKey('Data')) { Copy-DumplingsTaskConfiguration $Data } else { $null }
+    InitialState = if ($PSBoundParameters.ContainsKey('InitialState') -and $null -ne $InitialState) { Copy-DumplingsTaskConfiguration $InitialState } else { $null }
+    LastState    = if ($PSBoundParameters.ContainsKey('LastState') -and $null -ne $LastState) { Copy-DumplingsTaskConfiguration $LastState } else { $null }
+    DependsOn    = [string[]]@($DependsOn | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+  }
+
+  & $Session['TaskSpawner'] $Descriptor
+}
+
+Export-ModuleMember -Function Initialize-DumplingsYamlFast, Read-DumplingsYamlDocument, New-DumplingsTaskScheduler, New-DumplingsPerformanceRecorder, New-DumplingsTaskObserverRegistry, Export-DumplingsPerformance, Copy-DumplingsTaskConfiguration, Add-DumplingsTask

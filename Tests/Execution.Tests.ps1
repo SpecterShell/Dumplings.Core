@@ -180,4 +180,51 @@ Describe 'Execution context and measurement contracts' {
     $Registry.NotifyStart('Contoso.After', 'DumplingsWok0', 456L)
     $Events.Count | Should -Be 2
   }
+
+  It 'supports dynamic task enqueueing with dependency resolution, depth limits, and failure blocking' {
+    $Scheduler = New-DumplingsTaskScheduler -Plan ([pscustomobject]@{
+        TaskNames    = @('Parent', 'Failing')
+        Dependencies = @{ Parent = @(); Failing = @() }
+      })
+    $Scheduler.MaxDynamicDepth = 2
+    $Scheduler.MaxDynamicTasks = 4
+
+    $Scheduler.Acquire('w0') | Should -Be 'Parent'
+    # Enqueue child depending on running Parent and immediate sibling
+    $Scheduler.Enqueue('ChildImmediate', @(), 'Parent')
+    $Scheduler.Enqueue('ChildAfterParent', @('Parent'), 'Parent')
+    $Scheduler.Count | Should -Be 4
+    $Scheduler.DynamicTaskCount | Should -Be 2
+    $Scheduler.GetDepth('Parent') | Should -Be 0
+    $Scheduler.GetDepth('ChildImmediate') | Should -Be 1
+
+    # Duplicate name & missing dependency rejected
+    { $Scheduler.Enqueue('ChildImmediate', @(), 'Parent') } | Should -Throw '*already scheduled*'
+    { $Scheduler.Enqueue('BadDep', @('NoSuchTask'), 'Parent') } | Should -Throw '*Missing dependency*'
+
+    # Depth 2 allowed, depth 3 rejected
+    $Scheduler.Enqueue('GrandChild', @('ChildImmediate'), 'ChildImmediate')
+    $Scheduler.GetDepth('GrandChild') | Should -Be 2
+    { $Scheduler.Enqueue('TooDeep', @(), 'GrandChild') } | Should -Throw '*depth limit*'
+
+    # Immediate child is ready before Parent completes; ChildAfterParent is still Pending
+    $Scheduler.TryAcquire('w1') | Should -Be 'Failing'
+    $Scheduler.Complete('w1', 'Failing', 'Failed') | Should -BeTrue
+    # Task depending on already-failed task is immediately Blocked
+    $Scheduler.Enqueue('BlockedChild', @('Failing'), 'Parent')
+    $Scheduler.States['BlockedChild'] | Should -Be 'Blocked'
+    # MaxDynamicTasks = 4 reached
+    { $Scheduler.Enqueue('OverLimit', @(), 'Parent') } | Should -Throw '*limit*'
+
+    $Scheduler.TryAcquire('w1') | Should -Be 'ChildImmediate'
+    $Scheduler.Complete('w1', 'ChildImmediate', 'Succeeded') | Should -BeTrue
+    $Scheduler.TryAcquire('w1') | Should -Be 'GrandChild'
+    $Scheduler.Complete('w1', 'GrandChild', 'Succeeded') | Should -BeTrue
+    # ChildAfterParent waits until Parent succeeds
+    $Scheduler.TryAcquire('w1') | Should -BeNullOrEmpty
+    $Scheduler.Complete('w0', 'Parent', 'Succeeded') | Should -BeTrue
+    $Scheduler.TryAcquire('w1') | Should -Be 'ChildAfterParent'
+    $Scheduler.Complete('w1', 'ChildAfterParent', 'Succeeded') | Should -BeTrue
+    $Scheduler.CompletedCount | Should -Be $Scheduler.Count
+  }
 }

@@ -47,7 +47,7 @@ function Resolve-DumplingsTaskDependency {
   }
 
   $Dependencies = [System.Collections.Generic.Dictionary[string, string[]]]::new([System.StringComparer]::Ordinal)
-  $Tasks = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::Ordinal)
+  $Tasks = [System.Collections.Concurrent.ConcurrentDictionary[string, object]]::new([System.StringComparer]::Ordinal)
   while ($PendingTasks.Count -gt 0) {
     $CurrentTask = $PendingTasks.Dequeue()
 

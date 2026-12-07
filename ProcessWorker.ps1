@@ -20,7 +20,8 @@ param (
   [Parameter(Mandatory)][string]$InitPath,
   [Parameter(Mandatory)][string]$TaskName,
   [int]$WorkerId = 0,
-  [Parameter(Mandatory)][string]$ResultPath
+  [Parameter(Mandatory)][string]$ResultPath,
+  [string]$DynamicTaskPath
 )
 
 Set-StrictMode -Version 3
@@ -61,9 +62,15 @@ try {
   Import-Module (Join-Path $Init.CorePath 'Libraries' 'TaskProviders.psm1') -Scope Local -ErrorAction Stop
 
   $PluginPlan = PluginStore\Get-DumplingsPluginLoadPlan -Path $Init.PresetPath -PatchPath @($Init.PatchPaths)
-  $SinglePlan = Resolve-DumplingsTaskDependency -TaskDirectory $Init.TaskDirectory -TaskName @($TaskName) -PluginPlan $PluginPlan
-  $Record = $SinglePlan.Tasks[$TaskName]
-  if ($Record.TaskPreset) {
+  $IsDynamicRecord = $false
+  if (-not [string]::IsNullOrWhiteSpace($DynamicTaskPath)) {
+    $Record = Import-Clixml -LiteralPath $DynamicTaskPath -ErrorAction Stop
+    $IsDynamicRecord = [bool]($Record.PSObject.Properties['IsDynamic'] -and $Record.IsDynamic)
+  } else {
+    $SinglePlan = Resolve-DumplingsTaskDependency -TaskDirectory $Init.TaskDirectory -TaskName @($TaskName) -PluginPlan $PluginPlan
+    $Record = $SinglePlan.Tasks[$TaskName]
+  }
+  if ($Record.PSObject.Properties['TaskPreset'] -and $Record.TaskPreset) {
     $PluginPlan = PluginStore\Add-DumplingsTaskPluginSelection -Plan $PluginPlan -TaskPreset @($Record.TaskPreset)
   }
   $HookPlan = ModuleHooks\Get-DumplingsModuleHookPlan -ModulePath $Init.ModulePath -ModuleDirectory $PluginPlan.Directories
@@ -138,9 +145,10 @@ try {
   }
   ModuleHooks\Invoke-DumplingsModuleHook -Plan $HookPlan -Name WorkerStarting -Context $WorkerHookContext
 
-  $TaskHookPlan = if ($Record.TaskPreset -and $Record.TaskPreset.HookPlan) { $Record.TaskPreset.HookPlan } else { $HookPlan }
+  $TaskHookPlan = if ($Record.PSObject.Properties['TaskPreset'] -and $Record.TaskPreset -and $Record.TaskPreset.HookPlan) { $Record.TaskPreset.HookPlan } else { $HookPlan }
   $TaskType = $Record.Config.Type
   $TaskErrors = [Collections.Generic.List[string]]::new()
+  $SpawnedTasks = [Collections.Generic.List[object]]::new()
   $TaskScope = $WorkerScope.CreateChild($TaskName)
   $TaskHookContext = [ordered]@{
     RootPath        = $Init.RootPath
@@ -170,8 +178,20 @@ try {
   $LegacyTask = $false
   try {
     $Global:DumplingsSessionStorage.TaskScope = $TaskScope
+    $Global:DumplingsSessionStorage.TaskSpawner = {
+      param([Collections.IDictionary]$Descriptor)
+      $SpawnedTasks.Add($Descriptor)
+    }.GetNewClosure()
     $Properties = @{ Name = $TaskName; Path = $Record.Path; Config = (Copy-DumplingsTaskConfiguration $Record.Config) }
-    if ($Record.TaskPreset) {
+    if ($IsDynamicRecord) {
+      $Properties.ScriptText = $Record.ScriptText
+      $Properties.IsDynamic = $true
+      $Properties.ParentTask = $Record.ParentTask
+      if ($null -ne $Record.Data) { $Properties.Data = Copy-DumplingsTaskConfiguration $Record.Data }
+      if ($null -ne $Record.InitialState) { $Properties.InitialState = Copy-DumplingsTaskConfiguration $Record.InitialState }
+      if ($null -ne $Record.LastState) { $Properties.LastState = Copy-DumplingsTaskConfiguration $Record.LastState }
+    }
+    if ($Record.PSObject.Properties['TaskPreset'] -and $Record.TaskPreset) {
       $TaskRuntime = TaskProviders\Start-DumplingsTaskPluginScope -TaskPreset $Record.TaskPreset -PluginLoad $PluginLoad -Scope $TaskScope
       $TaskHookContext.TaskRuntime = $TaskRuntime
       $Properties.Services = $TaskRuntime.GetServices($Record.TaskPreset.EntryId)
@@ -182,7 +202,7 @@ try {
         ConfigOrigins = Copy-DumplingsTaskConfiguration $Record.TaskPreset.Origin
       }
     }
-    $Task = TaskProviders\New-DumplingsProviderTask -Name $TaskType -Properties $Properties -Scope $TaskScope -AllowLegacy:(!$Record.TaskPreset)
+    $Task = TaskProviders\New-DumplingsProviderTask -Name $TaskType -Properties $Properties -Scope $TaskScope -AllowLegacy:(!($Record.PSObject.Properties['TaskPreset'] -and $Record.TaskPreset))
     if ($null -eq $Task) {
       $LegacyTask = $true
       $Task = New-Object -TypeName $TaskType -ArgumentList $Properties
@@ -232,6 +252,7 @@ try {
       }
     }
   } finally {
+    $Global:DumplingsSessionStorage.Remove('TaskSpawner')
     $Global:DumplingsSessionStorage.Remove('TaskScope')
     try {
       try { if ($TaskRuntime) { $TaskRuntime.Dispose() } }
@@ -289,10 +310,11 @@ try {
   try { if ($ProcessScope) { $ProcessScope.Dispose() } } catch { $null = $_ }
 
   $ResultPayload = @{
-    TaskName = $TaskName
-    Outcome  = $Outcome
-    Snapshot = $Snapshot
-    Error    = $ErrorMessage
+    TaskName     = $TaskName
+    Outcome      = $Outcome
+    Snapshot     = $Snapshot
+    Error        = $ErrorMessage
+    SpawnedTasks = if ($null -ne $SpawnedTasks) { @($SpawnedTasks) } else { @() }
   }
   Export-Clixml -LiteralPath $ResultPath -InputObject $ResultPayload -Depth 10 -Force
 }

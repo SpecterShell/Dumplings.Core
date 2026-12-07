@@ -124,7 +124,8 @@ try {
     $Outcome = 'Failed'
     try {
       $Record = $Context.Plan.Tasks[$TaskName]
-      if ($Record.TaskPreset -and $Record.TaskPreset.HookPlan) { $TaskHookPlan = $Record.TaskPreset.HookPlan }
+      $IsDynamicRecord = [bool]($Record.PSObject.Properties['IsDynamic'] -and $Record.IsDynamic)
+      if ($Record.PSObject.Properties['TaskPreset'] -and $Record.TaskPreset -and $Record.TaskPreset.HookPlan) { $TaskHookPlan = $Record.TaskPreset.HookPlan }
       $TaskType = $Record.Config.Type
       $TaskHookContext = [ordered]@{
         RootPath = $Context.RootPath; ModulePath = $Context.ModulePath; Preference = $Context.Preference
@@ -137,8 +138,44 @@ try {
       }
       try {
         $Global:DumplingsSessionStorage.TaskScope = $TaskHookContext.Scope
+        $ParentTaskName = $TaskName
+        $Global:DumplingsSessionStorage.TaskSpawner = {
+          param([Collections.IDictionary]$Descriptor)
+          $ChildName = [string]$Descriptor['Name']
+          $ChildRecord = [pscustomobject]@{
+            Name         = $ChildName
+            Path         = $null
+            ScriptPath   = $null
+            ScriptText   = [string]$Descriptor['ScriptText']
+            Config       = $Descriptor['Config']
+            Data         = $Descriptor['Data']
+            InitialState = $Descriptor['InitialState']
+            LastState    = $Descriptor['LastState']
+            TaskPreset   = $null
+            IsDynamic    = $true
+            ParentTask   = $ParentTaskName
+          }
+          if (-not $Context.Plan.Tasks.TryAdd($ChildName, $ChildRecord)) {
+            throw "A task named '$ChildName' already exists in the current execution plan."
+          }
+          try {
+            $Context.Scheduler.Enqueue($ChildName, [string[]]$Descriptor['DependsOn'], $ParentTaskName)
+          } catch {
+            $Removed = $null
+            $null = $Context.Plan.Tasks.TryRemove($ChildName, [ref]$Removed)
+            throw
+          }
+        }.GetNewClosure()
         $Properties = @{ Name = $TaskName; Path = $Record.Path; Config = (Copy-DumplingsTaskConfiguration $Record.Config) }
-        if ($Record.TaskPreset) {
+        if ($IsDynamicRecord) {
+          $Properties.ScriptText = $Record.ScriptText
+          $Properties.IsDynamic = $true
+          $Properties.ParentTask = $Record.ParentTask
+          if ($null -ne $Record.Data) { $Properties.Data = Copy-DumplingsTaskConfiguration $Record.Data }
+          if ($null -ne $Record.InitialState) { $Properties.InitialState = Copy-DumplingsTaskConfiguration $Record.InitialState }
+          if ($null -ne $Record.LastState) { $Properties.LastState = Copy-DumplingsTaskConfiguration $Record.LastState }
+        }
+        if ($Record.PSObject.Properties['TaskPreset'] -and $Record.TaskPreset) {
           $TaskRuntime = TaskProviders\Start-DumplingsTaskPluginScope -TaskPreset $Record.TaskPreset -PluginLoad $PluginLoad -Scope $TaskHookContext.Scope
           $TaskHookContext.TaskRuntime = $TaskRuntime
           $Properties.Services = $TaskRuntime.GetServices($Record.TaskPreset.EntryId)
@@ -209,6 +246,7 @@ try {
           }
         }
       } finally {
+        $Global:DumplingsSessionStorage.Remove('TaskSpawner')
         $Global:DumplingsSessionStorage.Remove('TaskScope')
         try {
           try { if ($TaskRuntime) { $TaskRuntime.Dispose() } }

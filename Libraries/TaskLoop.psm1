@@ -285,6 +285,12 @@ function Invoke-DumplingsTaskLoop {
           $Seq++
           $Context.Tracker[$SlotName] = $NextTask
           $ResultPath = Join-Path $CachePath "proc-result-${SlotId}-${Seq}.clixml"
+          $DynamicTaskPath = $null
+          $NextRecord = $Plan.Tasks[$NextTask]
+          if ($NextRecord -and $NextRecord.PSObject.Properties['IsDynamic'] -and $NextRecord.IsDynamic) {
+            $DynamicTaskPath = Join-Path $CachePath "proc-dyn-${SlotId}-${Seq}.clixml"
+            $NextRecord | Export-Clixml -LiteralPath $DynamicTaskPath -Depth 12 -Force
+          }
 
           $StartInfo = [Diagnostics.ProcessStartInfo]::new()
           $StartInfo.FileName = $PwshExe
@@ -292,7 +298,12 @@ function Invoke-DumplingsTaskLoop {
           $StartInfo.UseShellExecute = $false
           $StartInfo.RedirectStandardOutput = $true
           $StartInfo.RedirectStandardError = $true
-          foreach ($Arg in @('-NoProfile', '-NonInteractive', '-File', $ProcessWorkerPath, '-InitPath', $InitPath, '-TaskName', $NextTask, '-WorkerId', [string]$SlotId, '-ResultPath', $ResultPath)) {
+          $WorkerArgs = [Collections.Generic.List[string]]@('-NoProfile', '-NonInteractive', '-File', $ProcessWorkerPath, '-InitPath', $InitPath, '-TaskName', $NextTask, '-WorkerId', [string]$SlotId, '-ResultPath', $ResultPath)
+          if ($DynamicTaskPath) {
+            $WorkerArgs.Add('-DynamicTaskPath')
+            $WorkerArgs.Add($DynamicTaskPath)
+          }
+          foreach ($Arg in $WorkerArgs) {
             $null = $StartInfo.ArgumentList.Add($Arg)
           }
 
@@ -300,15 +311,16 @@ function Invoke-DumplingsTaskLoop {
           $TaskStartedAt = [Diagnostics.Stopwatch]::GetTimestamp()
           if ($null -ne $TaskObservers) { $TaskObservers.NotifyStart($NextTask, $SlotName, $TaskStartedAt) }
           $ActiveProcesses.Add(@{
-              SlotId     = $SlotId
-              WorkerName = $SlotName
-              TaskName   = $NextTask
-              Process    = $Proc
-              StdOutTask = $Proc.StandardOutput.ReadToEndAsync()
-              StdErrTask = $Proc.StandardError.ReadToEndAsync()
-              ResultPath = $ResultPath
-              StartedAt  = $TaskStartedAt
-              Deadline   = $TaskStartedAt + [long]($EffectiveTimeout * [Diagnostics.Stopwatch]::Frequency)
+              SlotId          = $SlotId
+              WorkerName      = $SlotName
+              TaskName        = $NextTask
+              Process         = $Proc
+              StdOutTask      = $Proc.StandardOutput.ReadToEndAsync()
+              StdErrTask      = $Proc.StandardError.ReadToEndAsync()
+              ResultPath      = $ResultPath
+              DynamicTaskPath = $DynamicTaskPath
+              StartedAt       = $TaskStartedAt
+              Deadline        = $TaskStartedAt + [long]($EffectiveTimeout * [Diagnostics.Stopwatch]::Frequency)
             })
         }
 
@@ -323,12 +335,16 @@ function Invoke-DumplingsTaskLoop {
             $ActiveProcesses.RemoveAt($i)
             $Outcome = 'Failed'
             $Snapshot = $null
+            $SpawnedFromProcess = @()
             try {
               $null = [Threading.Tasks.Task]::WaitAll(@($Entry.StdOutTask, $Entry.StdErrTask), 5000)
               if ([IO.File]::Exists($Entry.ResultPath)) {
                 $Res = Import-Clixml -LiteralPath $Entry.ResultPath -ErrorAction Stop
                 $Outcome = $Res.Outcome
                 $Snapshot = $Res.Snapshot
+                if ($Res.Contains('SpawnedTasks') -and $null -ne $Res.SpawnedTasks) {
+                  $SpawnedFromProcess = @($Res.SpawnedTasks | Where-Object { $_ -is [Collections.IDictionary] -and -not [string]::IsNullOrWhiteSpace([string]$_['Name']) })
+                }
                 if ($Res.Error) { Write-Log "$($Entry.WorkerName) [$($Entry.TaskName)]: $($Res.Error)" -Level Error }
               } elseif ($Entry.Process.ExitCode -ne 0) {
                 $RunnerHookContext.StopReason = 'WorkerFailure'
@@ -339,6 +355,36 @@ function Invoke-DumplingsTaskLoop {
               $Entry.Process.Dispose()
               if ([IO.File]::Exists($Entry.ResultPath)) {
                 try { [IO.File]::Delete($Entry.ResultPath) } catch { $null = $_ }
+              }
+              if ($Entry.DynamicTaskPath -and [IO.File]::Exists($Entry.DynamicTaskPath)) {
+                try { [IO.File]::Delete($Entry.DynamicTaskPath) } catch { $null = $_ }
+              }
+              foreach ($Spawn in $SpawnedFromProcess) {
+                $ChildName = [string]$Spawn['Name']
+                $ChildRecord = [pscustomobject]@{
+                  Name         = $ChildName
+                  Path         = $null
+                  ScriptPath   = $null
+                  ScriptText   = [string]$Spawn['ScriptText']
+                  Config       = $Spawn['Config']
+                  Data         = $Spawn['Data']
+                  InitialState = $Spawn['InitialState']
+                  LastState    = $Spawn['LastState']
+                  TaskPreset   = $null
+                  IsDynamic    = $true
+                  ParentTask   = $Entry.TaskName
+                }
+                if ($Plan.Tasks.TryAdd($ChildName, $ChildRecord)) {
+                  try {
+                    $Scheduler.Enqueue($ChildName, [string[]]$Spawn['DependsOn'], $Entry.TaskName)
+                  } catch {
+                    $Removed = $null
+                    $null = $Plan.Tasks.TryRemove($ChildName, [ref]$Removed)
+                    Write-Log "Failed to enqueue dynamic task '$ChildName' spawned by '$($Entry.TaskName)': $_" -Level Error
+                  }
+                } else {
+                  Write-Log "Dynamic task '$ChildName' spawned by '$($Entry.TaskName)' already exists in the execution plan." -Level Error
+                }
               }
               $null = $Scheduler.Complete($Entry.WorkerName, $Entry.TaskName, $Outcome)
               if ($Performance) { $Performance.Record('TaskExecution', $Entry.StartedAt) }
@@ -374,6 +420,9 @@ function Invoke-DumplingsTaskLoop {
               $Entry.Process.Dispose()
               if ([IO.File]::Exists($Entry.ResultPath)) {
                 try { [IO.File]::Delete($Entry.ResultPath) } catch { $null = $_ }
+              }
+              if ($Entry.DynamicTaskPath -and [IO.File]::Exists($Entry.DynamicTaskPath)) {
+                try { [IO.File]::Delete($Entry.DynamicTaskPath) } catch { $null = $_ }
               }
               $Scheduler.FailWorker($Entry.WorkerName)
               if ($Performance) { $Performance.Record('TaskExecution', $Entry.StartedAt) }
