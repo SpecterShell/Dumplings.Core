@@ -250,9 +250,43 @@ namespace Dumplings.Core
         private readonly object gate = new object();
         private readonly SortedDictionary<string, Timing> values = new SortedDictionary<string, Timing>(StringComparer.Ordinal);
         private readonly SortedDictionary<string, Breakdown> breakdowns = new SortedDictionary<string, Breakdown>(StringComparer.OrdinalIgnoreCase);
-        private static readonly HashSet<string> stages = new HashSet<string>(new[] {
-            "Startup", "Planning", "Imports", "TaskExecution", "QueueWait", "Download", "Hash", "Parsing", "Manifest", "Shutdown"
+        private readonly HashSet<string> stages = new HashSet<string>(new[] {
+            "Startup", "Planning", "Imports", "TaskExecution", "QueueWait", "Shutdown"
         }, StringComparer.Ordinal);
+        private const int MaxStages = 64;
+
+        private static bool IsValidStageName(string stage)
+        {
+            if (string.IsNullOrEmpty(stage) || stage.Length > 64) return false;
+            char first = stage[0];
+            if (!((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z'))) return false;
+            for (int i = 1; i < stage.Length; i++)
+            {
+                char ch = stage[i];
+                bool ok = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-';
+                if (!ok) return false;
+            }
+            return true;
+        }
+
+        /// <summary>Register a bounded, sanitized plugin-owned performance stage name.</summary>
+        public void RegisterStage(string stage)
+        {
+            if (!IsValidStageName(stage)) throw new ArgumentException("Invalid performance stage name.");
+            lock (gate)
+            {
+                if (stages.Contains(stage)) return;
+                if (stages.Count >= MaxStages) throw new InvalidOperationException("Too many registered performance stages.");
+                stages.Add(stage);
+            }
+        }
+
+        /// <summary>Register multiple plugin-owned performance stage names.</summary>
+        public void RegisterStages(string[] stageNames)
+        {
+            if (stageNames == null) return;
+            foreach (string stage in stageNames) RegisterStage(stage);
+        }
 
         private static double GetMilliseconds(long startedAt) => (Stopwatch.GetTimestamp() - startedAt) * 1000.0 / Stopwatch.Frequency;
 
@@ -264,28 +298,31 @@ namespace Dumplings.Core
 
         public void Record(string stage, long startedAt)
         {
-            if (!stages.Contains(stage)) throw new ArgumentException("Unknown performance stage.");
             double elapsed = GetMilliseconds(startedAt);
-            lock (gate) Accumulate(values, stage, elapsed);
+            lock (gate)
+            {
+                if (!stages.Contains(stage)) throw new ArgumentException("Unknown performance stage.");
+                Accumulate(values, stage, elapsed);
+            }
         }
 
         // Only trusted plugin code registers an output section and its fixed labels.
         // Worker runspaces registering the same contract obtain the same counter.
         public Breakdown RegisterBreakdown(string stage, string section, string labelColumn, string[] labels)
         {
-            if (!stages.Contains(stage)) throw new ArgumentException("Unknown performance stage.");
             if (string.IsNullOrWhiteSpace(section) || string.IsNullOrWhiteSpace(labelColumn) ||
                 StringComparer.OrdinalIgnoreCase.Equals(labelColumn, "Count") || StringComparer.OrdinalIgnoreCase.Equals(labelColumn, "Milliseconds"))
                 throw new ArgumentException("Invalid performance breakdown columns.");
             if (labels == null || labels.Length == 0 || labels.Length > 64) throw new ArgumentException("Invalid performance breakdown size.");
             lock (gate)
             {
+                if (!stages.Contains(stage)) throw new ArgumentException("Unknown performance stage.");
                 if (breakdowns.TryGetValue(section, out Breakdown breakdown))
                 {
                     if (!breakdown.Matches(stage, labelColumn, labels)) throw new ArgumentException("Conflicting performance breakdown registration.");
                     return breakdown;
                 }
-                if (breakdowns.Count >= stages.Count) throw new InvalidOperationException("Too many performance breakdowns.");
+                if (breakdowns.Count >= MaxStages) throw new InvalidOperationException("Too many performance breakdowns.");
                 var distinct = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (string label in labels)
                     if (string.IsNullOrWhiteSpace(label) || !distinct.Add(label)) throw new ArgumentException("Invalid performance breakdown labels.");

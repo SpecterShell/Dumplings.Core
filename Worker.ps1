@@ -133,12 +133,10 @@ try {
         Task = $null; TaskName = $TaskName; InvocationId = [guid]::NewGuid().ToString('N')
         Registry = $Context.Registry; Scope = $WorkerHookContext.Scope.CreateChild($TaskName)
         PluginRuntime = $WorkerHookContext.PluginRuntime; PluginRegistry = $WorkerHookContext.PluginRegistry; TaskRuntime = $null
-        SourceBinding = $Context.SourceBindings[$TaskName]
         InvocationError = $null; Items = [ordered]@{}; HookName = $null; HookPath = $null
       }
       try {
         $Global:DumplingsSessionStorage.TaskScope = $TaskHookContext.Scope
-        $Global:DumplingsSessionStorage.SourceBinding = $TaskHookContext.SourceBinding
         $Properties = @{ Name = $TaskName; Path = $Record.Path; Config = (Copy-DumplingsTaskConfiguration $Record.Config) }
         if ($Record.TaskPreset) {
           $TaskRuntime = TaskProviders\Start-DumplingsTaskPluginScope -TaskPreset $Record.TaskPreset -PluginLoad $PluginLoad -Scope $TaskHookContext.Scope
@@ -211,7 +209,6 @@ try {
           }
         }
       } finally {
-        $Global:DumplingsSessionStorage.Remove('SourceBinding')
         $Global:DumplingsSessionStorage.Remove('TaskScope')
         try {
           try { if ($TaskRuntime) { $TaskRuntime.Dispose() } }

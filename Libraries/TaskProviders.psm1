@@ -71,7 +71,7 @@ function Register-DumplingsTaskProvider {
   .SYNOPSIS
     Register the factory for a task type in the current worker.
   .PARAMETER Name
-    Type specified by the task's configuration, such as PackageTask or SimpleTask.
+    Type name specified by the task's configuration (Config.yaml Type field).
   .PARAMETER Create
     Scriptblock that accepts one Name, Path, Config dictionary and returns one task context.
   .PARAMETER IfActive
@@ -116,13 +116,8 @@ function New-DumplingsProviderTask {
         param($c, $p, $w, $a, $b)
         $Candidates = [Collections.Generic.List[object]]::new()
         $Active = @(Get-DumplingsTaskProviderName)
-        if ($Active.Count -gt 0) {
-          foreach ($TypeName in $Active) {
-            $Candidates.Add([pscustomobject]@{ Value = $TypeName; ToolTip = "Registered task provider '$TypeName'" })
-          }
-        } else {
-          $Candidates.Add([pscustomobject]@{ Value = 'PackageTask'; ToolTip = 'Standard WinGet package task provider' })
-          $Candidates.Add([pscustomobject]@{ Value = 'SimpleTask'; ToolTip = 'Lightweight script task provider' })
+        foreach ($TypeName in $Active) {
+          $Candidates.Add([pscustomobject]@{ Value = $TypeName; ToolTip = "Registered task provider '$TypeName'" })
         }
         Completion\Find-DumplingsCompletionMatch -Candidate $Candidates.ToArray() -WordToComplete $w
       })]
@@ -134,7 +129,7 @@ function New-DumplingsProviderTask {
   if ($null -eq $Script:TaskProviders) { throw 'The task provider registry is not active.' }
   $Create = $null
   if (!$Script:TaskProviders.TryGetValue($Name, [ref]$Create)) {
-    if ($AllowLegacy -and $Name -notin 'PackageTask', 'SimpleTask') { return }
+    if ($AllowLegacy -and $Script:TaskProviders.Count -eq 0) { return }
     throw "No task provider registered for '$Name' (task '$($Properties['Name'])'). Load the corresponding task plugin or module."
   }
 

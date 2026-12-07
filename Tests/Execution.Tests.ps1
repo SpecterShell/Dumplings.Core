@@ -109,10 +109,14 @@ Describe 'Execution context and measurement contracts' {
     $Result.PeakWorkingSetBytes | Should -BeGreaterThan 0
   }
 
-  It 'exports fixed owner labels and accumulates their stage total with the same duration' {
+  It 'exports fixed owner labels and plugin-registered stages with sanitized validation' {
     $Recorder = New-DumplingsPerformanceRecorder
     $Started = [Diagnostics.Stopwatch]::GetTimestamp() - [Diagnostics.Stopwatch]::Frequency
     $Labels = [string[]]@('Header', 'Payload', 'Unused')
+    { $Recorder.RegisterStage('https://example.invalid/token') } | Should -Throw
+    { $Recorder.Record('PluginStage', $Started) } | Should -Throw
+    $Recorder.RegisterStage('PluginStage')
+    $Recorder.RegisterStage('PluginStage') # idempotent
     $Readers = $Recorder.RegisterBreakdown('Imports', 'Readers', 'Reader', $Labels)
     $Same = $Recorder.RegisterBreakdown('Imports', 'Readers', 'Reader', $Labels)
     [object]::ReferenceEquals($Readers, $Same) | Should -BeTrue
@@ -123,7 +127,7 @@ Describe 'Execution context and measurement contracts' {
     $Readers.Record(0, $Started)
     $Same.Record(0, $Started)
     $Readers.Record(1, $Started)
-    $Recorder.Record('Hash', $Started)
+    $Recorder.Record('PluginStage', $Started)
     $Path = Join-Path $TestDrive 'with-breakdown.json'
     Export-DumplingsPerformance $Recorder $Path
     $Json = Get-Content $Path -Raw
@@ -136,7 +140,7 @@ Describe 'Execution context and measurement contracts' {
     $Result.Readers[1].Count | Should -Be 1
     $Imports = $Result.Stages | Where-Object Stage -EQ 'Imports'
     $Imports.Count | Should -Be 3
-    ($Result.Stages | Where-Object Stage -EQ 'Hash').Count | Should -Be 1
+    ($Result.Stages | Where-Object Stage -EQ 'PluginStage').Count | Should -Be 1
     $ReaderTotal = ($Result.Readers | Measure-Object Milliseconds -Sum).Sum
     $ReaderTotal | Should -BeGreaterThan 0
     [Math]::Abs($ReaderTotal - $Imports.Milliseconds) | Should -BeLessThan 0.001

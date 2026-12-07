@@ -123,29 +123,20 @@ class FrameworkProbeTask {
   [void] Dispose() { $this.Resource?.Dispose() }
 }
 '@
-    Set-Content (Join-Path $Module 'Source.ps1') @'
-param($Options, $Services, $Scope)
+    Set-Content (Join-Path $Module 'InvokeService.ps1') @'
+param($Channel, $HttpClient, $Scope)
 $Probe = $Global:DumplingsStorage['FrameworkProbe']
-$Probe.Events["source/$($Options.Channel)"] = $Services['http']
+$Probe.Events["service/$Channel"] = $HttpClient
 $Resource = [IO.MemoryStream]::new()
 $Scope.Own($Resource)
-$Probe.Resources["source/$($Options.Channel)"] = $Resource
-# Both bindings must be runnable before either invocation completes.
+$Probe.Resources["service/$Channel"] = $Resource
+# Both workers must be runnable before either invocation completes.
 if ($Probe.Rendezvous) {
   $null = $Probe.Rendezvous.Signal()
-  if (-not $Probe.Rendezvous.Wait([timespan]::FromSeconds(10))) { throw 'Source providers did not rendezvous.' }
+  if (-not $Probe.Rendezvous.Wait([timespan]::FromSeconds(10))) { throw 'Workers did not rendezvous.' }
 }
-if ($Options.Channel -eq 'alpha') { throw 'Expected alpha provider failure.' }
-"$($Services['http']):$($Options.Channel)"
-'@
-    Set-Content (Join-Path $Module 'Validate.ps1') @'
-param($Options)
-$Probe = $Global:DumplingsStorage['FrameworkProbe']
-if ([runspace]::DefaultRunspace.InstanceId -ne $Probe.Coordinator -or $Probe.Events.Keys -like 'import/*') {
-  throw 'Source options were not validated before worker imports.'
-}
-$Probe.Events["validate/$($Options.Channel)"] = 'coordinator'
-if ($Options.Channel -notin 'alpha', 'beta') { throw 'Invalid fixture channel.' }
+if ($Channel -eq 'alpha') { throw 'Expected alpha service failure.' }
+"${HttpClient}:${Channel}"
 '@
     $Hooks = @{
       RunnerStarting         = @'
@@ -165,11 +156,11 @@ if ($Context.ThrottleLimit -gt 1 -and $Context.Preference.ProbeScenario -eq 'Val
 }
 $Context.Registry.Register('http', 'offline', 'fixture-http')
 $Context.Registry.Register('http', 'other', 'other-http')
-$RequiredHttp = 'offline'
-if ($Context.Preference.ProbeScenario -eq 'AmbiguousService') { $RequiredHttp = $null }
 $Module = Split-Path $PSScriptRoot -Parent
-Register-DumplingsSourceProvider -Registry $Context.Registry -Id foo -ScriptPath (Join-Path $Module 'Source.ps1') `
-  -ValidateOptionsPath (Join-Path $Module 'Validate.ps1') -Requires @{ http = $RequiredHttp }
+$Context.Registry.Register('probe-script', 'default', (Join-Path $Module 'InvokeService.ps1'))
+if ($Context.Preference.ProbeScenario -eq 'StartupFailure') {
+  throw 'Expected coordinator startup failure.'
+}
 '@
       WorkerStarting         = @'
 if (-not [object]::ReferenceEquals($Context.Registry, $Probe.Registry)) { throw 'Worker received another registry.' }
@@ -179,8 +170,6 @@ $Probe.Resources["worker/$($Context.WorkerId)"] = $Resource
 '@
       BeforeTask             = @'
 if (-not [object]::ReferenceEquals($Context.Registry, $Probe.Registry)) { throw 'Task received another registry.' }
-if (($null -ne $Context.SourceBinding) -ne $Context.Task.Config.Contains('Source')) { throw 'Unexpected source binding.' }
-$Context.Items.Binding = $Context.SourceBinding
 $Context.Items.Scope = $Context.Scope
 $Resource = [IO.MemoryStream]::new()
 $Context.Scope.Own($Resource)
@@ -191,19 +180,18 @@ if ($Context.Preference.ProbeScenario -eq 'Timeout' -and $Context.TaskName -eq '
 }
 '@
       AfterTask              = @'
-if (-not [object]::ReferenceEquals($Context.SourceBinding, $Context.Items.Binding) -or
-    -not [object]::ReferenceEquals($Context.Scope, $Context.Items.Scope) -or
+if (-not [object]::ReferenceEquals($Context.Scope, $Context.Items.Scope) -or
     -not $Probe.Resources["task/$($Context.TaskName)"].CanRead) { throw 'Task context changed before AfterTask.' }
 $Probe.Events["after/$($Context.TaskName)"] = if ($Context.InvocationError) { $Context.InvocationError.Exception.Message } else { 'ok' }
 '@
       WorkerStopping         = @'
-if ($null -ne $Global:DumplingsSessionStorage['TaskScope'] -or $null -ne $Global:DumplingsSessionStorage['SourceBinding']) {
+if ($null -ne $Global:DumplingsSessionStorage['TaskScope']) {
   throw 'Task session state survived into worker cleanup.'
 }
 foreach ($Entry in $Probe.Events.GetEnumerator()) {
   if ($Entry.Key -like 'before/*' -and $Entry.Value -eq [string]$Context.WorkerId) {
     $Name = $Entry.Key.Substring('before/'.Length)
-    if ($Probe.Resources["task/$Name"].CanRead -or $Probe.Resources["source/$($Name.ToLowerInvariant())"]?.CanRead) {
+    if ($Probe.Resources["task/$Name"].CanRead -or $Probe.Resources["service/$($Name.ToLowerInvariant())"]?.CanRead) {
       throw "Task resources for $Name survived into worker cleanup."
     }
   }
@@ -237,17 +225,18 @@ $Probe.States = $Context.TaskStates
       if ($Scenario -eq 'Timeout' -and $Name -eq 'Beta') { $Config += "`nDependsOn: Alpha" }
       if ($Name -eq 'ZCustom') {
         $Script = @'
-if ($null -ne $Global:DumplingsSessionStorage['SourceBinding']) { throw 'Source binding leaked into a custom task.' }
 $Global:DumplingsStorage['FrameworkProbe'].Events['custom'] = 'ran'
 'custom-script'
 '@
       } else {
-        $Provider = if ($Name -eq 'Beta' -and $Scenario -eq 'MissingSource') { 'missing-source' } else { 'foo' }
-        $Channel = if ($Name -eq 'Beta' -and $Scenario -eq 'InvalidOptions') { 'invalid' } else { $Name.ToLowerInvariant() }
-        $Config += "`nSource:`n  Provider: $Provider`n  Options:`n    Channel: $Channel"
-        $Script = @'
-Invoke-DumplingsTaskSource -Binding $Global:DumplingsSessionStorage.SourceBinding -Scope $Global:DumplingsSessionStorage.TaskScope
-'@
+        $Channel = $Name.ToLowerInvariant()
+        $Config += "`nChannel: $Channel"
+        $Script = @"
+`$Probe = `$Global:DumplingsStorage['FrameworkProbe']
+`$SvcScript = `$Probe.Registry.Resolve('probe-script', 'default')
+`$Http = `$Probe.Registry.Resolve('http', 'offline')
+& `$SvcScript -Channel '$Channel' -HttpClient `$Http -Scope `$Global:DumplingsSessionStorage.TaskScope
+"@
       }
       Set-Content (Join-Path $TaskPath 'Config.yaml') $Config
       Set-Content (Join-Path $TaskPath 'Script.ps1') $Script
@@ -356,14 +345,12 @@ Describe 'Framework runner integration' {
 
     $Events = $Result.Events
     @($Events.Keys -like 'import/*').Count | Should -Be $Workers
-    $Events['validate/alpha'] | Should -Be 'coordinator'
-    $Events['validate/beta'] | Should -Be 'coordinator'
-    @($Events.Keys -like 'source/*' | Sort-Object) | Should -Be @('source/alpha', 'source/beta')
-    $Events['source/alpha'] | Should -Be 'fixture-http'
-    $Events['source/beta'] | Should -Be 'fixture-http'
+    @($Events.Keys -like 'service/*' | Sort-Object) | Should -Be @('service/alpha', 'service/beta')
+    $Events['service/alpha'] | Should -Be 'fixture-http'
+    $Events['service/beta'] | Should -Be 'fixture-http'
     @($Events['before/Alpha'], $Events['before/Beta'] | Sort-Object -Unique).Count | Should -Be $Workers
     $Events['custom'] | Should -Be 'ran'
-    $Events['after/Alpha'] | Should -Match 'Expected alpha provider failure'
+    $Events['after/Alpha'] | Should -Match 'Expected alpha service failure'
     $Events['after/Beta'] | Should -Be 'ok'
     $Events['after/ZCustom'] | Should -Be 'ok'
     $Result.States.Alpha | Should -Be 'Failed'
@@ -392,19 +379,12 @@ Describe 'Framework runner integration' {
     }
   }
 
-  It 'rejects <Scenario> at startup without importing workers or leaking the run resource' -ForEach @(
-    @{ Scenario = 'MissingSource'; Diagnostic = 'Beta.*missing-source'; Workers = 1 }
-    @{ Scenario = 'AmbiguousService'; Diagnostic = 'Alpha.*http.*ambiguous'; Workers = 2 }
-    @{ Scenario = 'InvalidOptions'; Diagnostic = 'Beta.*Invalid fixture channel'; Workers = 2 }
-  ) {
-    $Result = Invoke-FrameworkRunnerFixture -Scenario $Scenario -Workers $Workers -PassThru $false
-    $Result.Failure | Should -Match $Diagnostic
+  It 'rejects startup failure without importing workers or leaking the run resource' {
+    $Result = Invoke-FrameworkRunnerFixture -Scenario StartupFailure -Workers 2 -PassThru $false
+    $Result.Failure | Should -Match 'Expected coordinator startup failure'
     $Result.Events['stop'] | Should -Be 'RunnerFailure'
     $Result.Events['run-open-at-stop'] | Should -Be 'True'
-    @($Result.Events.Keys | Where-Object { $_ -like 'import/*' -or $_ -like 'source/*' -or $_ -eq 'custom' }).Count | Should -Be 0
-    if ($Scenario -eq 'InvalidOptions') {
-      $Result.Events['validate/invalid'] | Should -Be 'coordinator'
-    }
+    @($Result.Events.Keys | Where-Object { $_ -like 'import/*' -or $_ -like 'service/*' -or $_ -eq 'custom' }).Count | Should -Be 0
     @($Result.BeforeCallerDisposal.Keys) | Should -Be @('run')
     $Result.BeforeCallerDisposal['run'] | Should -BeFalse
     $Result.StillOpen | Should -BeNullOrEmpty

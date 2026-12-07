@@ -159,12 +159,7 @@ param (
       $Seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
       $Raw = [Collections.Generic.List[object]]::new()
       foreach ($Pair in @(
-          @{ Name = '-Dry'; Tip = 'Dry run mode (also consider -EnableWrite $false -EnableMessage $false)' }
-          @{ Name = '-Force'; Tip = 'Force task execution even when upstream version matches local state' }
           @{ Name = '-NoSkip'; Tip = 'Ignore Skip flag in task Config.yaml' }
-          @{ Name = '-EnableWrite'; Tip = 'Enable or disable state/file writes (Boolean)' }
-          @{ Name = '-EnableMessage'; Tip = 'Enable or disable messaging notifications (Boolean)' }
-          @{ Name = '-EnableSubmit'; Tip = 'Enable or disable WinGet PR submission (Boolean)' }
           @{ Name = '-Timeout'; Tip = 'Per-task execution timeout in seconds' }
           @{ Name = '-TaskRetryCount'; Tip = 'Number of automatic retries for failed tasks' }
           @{ Name = '-ThrottleLimit'; Tip = 'Maximum number of concurrent worker threads' }

@@ -60,12 +60,17 @@ Describe 'Cordis Runtime.ps1 lifecycle hook events' {
     param($Context)
     $HostSvc = $Context.Services['core.host']
     $TraceList = $HostSvc.Arguments.Trace
-    $SourceScript = Join-Path $PSScriptRoot 'Source.ps1'
     $Context.On('runner:starting', {
       param($Payload)
       $TraceList.Add("runner:starting:hasReg=$($null -ne $Payload.Registry)")
       $Payload.Storage['RunnerStarted'] = $true
-      Framework\Register-DumplingsSourceProvider -Registry $Payload.Registry -Id 'CordisSource' -ScriptPath $SourceScript
+      $Payload.Registry.Register('demo-service', 'CordisService', 'from-cordis-service')
+    }.GetNewClosure())
+    $Context.On('task-loop:planned', {
+      param($Payload)
+      $SvcVal = $Payload.Registry.Resolve('demo-service', 'CordisService')
+      $Payload.Storage['ResolvedService'] = "${SvcVal}:$($Payload.Plan.Tasks['Demo'].Config.Tag)"
+      $TraceList.Add("task-loop:planned:$($Payload.Storage['ResolvedService'])")
     }.GetNewClosure())
     $Context.On('runner:stopping', {
       param($Payload)
@@ -75,7 +80,6 @@ Describe 'Cordis Runtime.ps1 lifecycle hook events' {
   }
 }
 '@
-      'Source.ps1'  = 'param($Options, $Services, $Scope); "from-cordis-source:$($Options.Tag)"'
     }
 
     $null = New-LifecyclePlugin -Store $Store -Id 'Worker.LifecycleHooks' -Fields @{
@@ -140,14 +144,11 @@ $Context.Storage['Trace'].Add("legacy:BeforeTask:$($Context.TaskName)")
     $TaskDir = (New-Item -ItemType Directory -Path (Join-Path $Root 'Tasks/Demo')).FullName
     Set-Content -LiteralPath (Join-Path $TaskDir 'Config.yaml') @'
 Type: SimpleTask
-Source:
-  Provider: CordisSource
-  Options:
-    Tag: v1
+Tag: v1
 '@
     Set-Content -LiteralPath (Join-Path $TaskDir 'Script.ps1') @'
 param($Context)
-$Val = Invoke-DumplingsTaskSource
+$Val = $Global:DumplingsStorage['ResolvedService']
 $Global:DumplingsStorage['Trace'].Add("script:$Val")
 $Context.CurrentState.SourceValue = $Val
 '@
@@ -170,15 +171,16 @@ $Context.CurrentState.SourceValue = $Val
 
       $Snapshots.Count | Should -Be 1
       $Snapshots[0].InvocationSucceeded | Should -BeTrue
-      $Snapshots[0].CurrentState.SourceValue | Should -BeExactly 'from-cordis-source:v1'
+      $Snapshots[0].CurrentState.SourceValue | Should -BeExactly 'from-cordis-service:v1'
 
       # Each Cordis event and legacy hook executed exactly once in deterministic lifecycle order.
       $Trace.ToArray() | Should -BeExactly @(
         'runner:starting:hasReg=True'
+        'task-loop:planned:from-cordis-service:v1'
         'worker:starting:DumplingsWok0'
         'task:before:Demo'
         'legacy:BeforeTask:Demo'
-        'script:from-cordis-source:v1'
+        'script:from-cordis-service:v1'
         'task:after:Demo:err=False'
         'task:completed:Demo:Succeeded'
         'worker:stopping:DumplingsWok0'

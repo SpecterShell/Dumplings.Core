@@ -100,7 +100,7 @@ Declare dependencies in `Config.yaml`. Neither a name beginning with `#` nor acc
 
 ## Measurements
 
-Use `-MeasurePerformance` to collect `Startup`, `Planning`, `Imports`, `TaskExecution`, `QueueWait`, `Download`, `Hash`, `Parsing`, `Manifest` and `Shutdown` durations when those stages execute. Measurements contain aggregate counts and elapsed milliseconds, never task names, URLs, tokens, exception messages or request bodies. The switch does not enable submission, messaging or state writes.
+Use `-MeasurePerformance` to collect Core's built-in `Startup`, `Planning`, `Imports`, `TaskExecution`, `QueueWait`, and `Shutdown` durations (plus any bounded stages registered by plugins via `RegisterStage(...)`) when those stages execute. Measurements contain aggregate counts and elapsed milliseconds, never task names, URLs, tokens, exception messages or request bodies. The switch does not enable submission, messaging or state writes.
 
 When WinGet.Update actually invokes a parser, its optional `Parsers` section breaks down `Parsing` by family. Cache hits add no time or count. A generic EXE attempt without a resolved family stays in a separate bucket. Sort these rows by total `Milliseconds` to find where a run spent time. Dividing by `Count` gives the mean adapter cost, including any detection, child processes or nested analysis inside that call. These times can overlap across workers.
 
@@ -170,24 +170,23 @@ Startup and `BeforeTask` hooks run in dependency order and stop on the first fai
 
 ## Providers and resource ownership
 
-A module can register a service or a PowerShell source reader in its `RunnerStarting` hook. Once all startup hooks return, Core seals the registry and resolves the `Source` of every selected task, including dependencies. An unknown provider, an ambiguous service requirement, or an option rejected by the reader stops the run before a worker starts. Tasks without `Source` run as before. Selecting the same reader does not create a `DependsOn` edge.
+A plugin or module can register shared services in its `runner:starting` / `RunnerStarting` hook. Once all startup hooks return, Core seals the run-owned `ProviderRegistry` and invokes `task-loop:planned` so plugins (such as `Source.Core` for package source providers) can validate and bind task-level configuration before any worker starts.
 
-For example, a module that ships a release reader can register it with an HTTP service:
+For example, a plugin can register a shared HTTP client owned by the run scope:
 
 ```powershell
-# Plugins/Example/Hooks/RunnerStarting.ps1
-param($Context)
-$client = [Net.Http.HttpClient]::new()
-$Context.Scope.Own($client)
-$Context.Registry.Register('http', 'managed', $client)
-Register-DumplingsSourceProvider -Registry $Context.Registry -Id 'example.release' -Requires @{ http = 'managed' } -ScriptPath (Join-Path $PSScriptRoot '../Read-Release.ps1') -ValidateOptionsPath (Join-Path $PSScriptRoot '../Test-ReleaseOptions.ps1')
+# Plugins/Example/Runtime.ps1
+$Context.On('runner:starting', {
+  param($EventContext)
+  $client = [Net.Http.HttpClient]::new()
+  $EventContext.Scope.Own($client)
+  $EventContext.Registry.Register('http', 'managed', $client)
+})
 ```
 
-Register paths from trusted plugin code. The optional validator receives `-Options` in the coordinator and throws for invalid input. The reader runs in the calling runspace and receives `-Options`, `-Services`, and `-Scope`. In this example, `$Services['http']` is the shared client. `Invoke-DumplingsTaskSource` returns the reader's output. Outside a worker, supply both `-Binding` and `-Scope`. See [using a registered source reader](https://github.com/SpecterShell/Dumplings/blob/HEAD/.agents/skills/author-dumplings-task/references/task/dependencies-and-providers.md#using-a-registered-source-reader) for task configuration. Core supplies the registry and binding API; individual forge and feed readers live in plugins.
+Capability names and provider IDs are case-sensitive. An empty service ID resolves the sole registered implementation of that capability. Services shared across workers must support concurrent use.
 
-Capability names and provider IDs are case-sensitive. An empty service ID in `-Requires` requests the sole registered implementation of that capability. Specify the ID when transport behavior matters. Services shared across workers must support concurrent use. Each task gets a separate copy of its options.
-
-Run hooks own run-wide services, worker hooks own worker-local resources, and task hooks and readers own resources for one invocation. Register managed resources with `$Scope.Own()` or `$Scope.OwnAsync()`. Publishing a service does not transfer ownership. Scopes dispose resources in reverse acquisition order and attempt every disposal even if one fails. On forced shutdown the coordinator disposes surviving worker scopes after stopping the jobs and before `RunnerStopping`. Give scopes only resources whose disposal is safe on that thread. Keep PowerShell cleanup that requires the worker runspace in stopping or after-task hooks.
+Run hooks own run-wide services, worker hooks own worker-local resources, and task hooks own resources for one invocation. Register managed resources with `$Scope.Own()` or `$Scope.OwnAsync()`. Publishing a service does not transfer ownership. Scopes dispose resources in reverse acquisition order and attempt every disposal even if one fails. On forced shutdown the coordinator disposes surviving worker scopes after stopping the jobs and before `RunnerStopping`. Give scopes only resources whose disposal is safe on that thread. Keep PowerShell cleanup that requires the worker runspace in stopping or after-task hooks.
 
 ## Plugin instance runtime
 

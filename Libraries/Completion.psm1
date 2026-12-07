@@ -8,17 +8,48 @@ $Script:CompletionRegistry = [Collections.Generic.Dictionary[string, Collections
 $Script:InstalledDispatchers = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 
 $Script:DefaultRunnerParams = @(
-  [pscustomobject]@{ Name = '-Dry'; ToolTip = 'Dry run mode (disable side-effectful submission; also consider -EnableWrite $false -EnableMessage $false)' }
-  [pscustomobject]@{ Name = '-Force'; ToolTip = 'Force task execution even when upstream version matches local state' }
   [pscustomobject]@{ Name = '-NoSkip'; ToolTip = 'Ignore Skip flag in task Config.yaml' }
-  [pscustomobject]@{ Name = '-EnableWrite'; ToolTip = 'Enable or disable state/file writes (Boolean)' }
-  [pscustomobject]@{ Name = '-EnableMessage'; ToolTip = 'Enable or disable messaging notifications (Boolean)' }
-  [pscustomobject]@{ Name = '-EnableSubmit'; ToolTip = 'Enable or disable WinGet PR submission (Boolean)' }
   [pscustomobject]@{ Name = '-Timeout'; ToolTip = 'Per-task execution timeout in seconds' }
   [pscustomobject]@{ Name = '-TaskRetryCount'; ToolTip = 'Number of automatic retries for failed tasks' }
   [pscustomobject]@{ Name = '-ThrottleLimit'; ToolTip = 'Maximum number of concurrent worker threads' }
   [pscustomobject]@{ Name = '-LogLevel'; ToolTip = 'Runner logging verbosity (Verbose, Info, Warning, Error)' }
 )
+
+function Resolve-DumplingsCompletionPluginStore {
+  <#
+  .SYNOPSIS
+    Cold-safely locate plugin store directories from Preset.yaml or Modules/*/Plugins without importing YAML or plugin code.
+  #>
+  [OutputType([string[]])]
+  param ([string]$BaseDirectory = $PWD.ProviderPath)
+
+  $Stores = [Collections.Generic.List[string]]::new()
+  $Seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  $PresetPath = Join-Path $BaseDirectory 'Preset.yaml'
+  if ([IO.File]::Exists($PresetPath)) {
+    try {
+      foreach ($Line in [IO.File]::ReadLines($PresetPath)) {
+        if ($Line -match '^\s*(?:path|storePath)\s*:\s*[''"]?(?<Val>[^''"#\r\n]+)[''"]?') {
+          $Raw = $Matches.Val.Trim()
+          if ([string]::IsNullOrWhiteSpace($Raw)) { continue }
+          $Candidate = if ([IO.Path]::IsPathRooted($Raw)) { $Raw } else { Join-Path $BaseDirectory $Raw }
+          if ([IO.Directory]::Exists($Candidate) -and $Seen.Add($Candidate)) { $Stores.Add($Candidate) }
+        }
+      }
+    } catch { $null = $_ }
+  }
+  $ModulesDir = Join-Path $BaseDirectory 'Modules'
+  if ([IO.Directory]::Exists($ModulesDir)) {
+    try {
+      foreach ($Sub in [IO.Directory]::EnumerateDirectories($ModulesDir)) {
+        if ([IO.Directory]::Exists((Join-Path $Sub 'Plugins')) -and $Seen.Add($Sub)) {
+          $Stores.Add($Sub)
+        }
+      }
+    } catch { $null = $_ }
+  }
+  return $Stores.ToArray()
+}
 
 function Format-DumplingsCompletionValue {
   <#
@@ -284,8 +315,9 @@ function Complete-DumplingsPluginId {
     if ([IO.Directory]::Exists($Resolved)) { $Stores.Add($Resolved) }
   }
   if ($Stores.Count -eq 0) {
-    $DefaultStore = Join-Path $BaseDirectory 'Modules/Dumplings.Plugins'
-    if ([IO.Directory]::Exists($DefaultStore)) { $Stores.Add($DefaultStore) }
+    foreach ($Discovered in (Resolve-DumplingsCompletionPluginStore -BaseDirectory $BaseDirectory)) {
+      $Stores.Add($Discovered)
+    }
   }
 
   $Candidates = [Collections.Generic.List[object]]::new()
@@ -334,22 +366,29 @@ function Complete-DumplingsEntrypoint {
 
   $Candidates = [Collections.Generic.List[object]]::new()
   $Candidates.Add([pscustomobject]@{ Value = 'host.entrypoint'; ListItemText = 'host.entrypoint'; ToolTip = 'Default primary Cordis host entrypoint capability' })
-  $Candidates.Add([pscustomobject]@{ Value = 'runner.task-loop'; ListItemText = 'runner.task-loop'; ToolTip = 'Decoupled task-loop runner entrypoint provided by Runner.TaskLoop' })
 
-  $PluginsDir = Join-Path $BaseDirectory 'Modules/Dumplings.Plugins/Plugins'
-  if ([IO.Directory]::Exists($PluginsDir)) {
+  foreach ($Store in (Resolve-DumplingsCompletionPluginStore -BaseDirectory $BaseDirectory)) {
+    $PluginsDir = Join-Path $Store 'Plugins'
+    $SearchRoot = if ([IO.Directory]::Exists($PluginsDir)) { $PluginsDir } else { $Store }
+    if (-not [IO.Directory]::Exists($SearchRoot)) { continue }
     try {
-      foreach ($Dir in [IO.Directory]::EnumerateDirectories($PluginsDir)) {
+      foreach ($Dir in [IO.Directory]::EnumerateDirectories($SearchRoot)) {
         $DescriptorPath = Join-Path $Dir 'Plugin.psd1'
         if (-not [IO.File]::Exists($DescriptorPath)) { continue }
         $Text = [IO.File]::ReadAllText($DescriptorPath)
         if ($Text -notmatch "Activation\s*=\s*'Host'") { continue }
         $PluginId = [IO.Path]::GetFileName($Dir)
-        $ProvidesMatch = [regex]::Match($Text, "(?s)Provides\s*=\s*@\(([^)]*)\)")
-        if ($ProvidesMatch.Success) {
-          foreach ($ItemMatch in [regex]::Matches($ProvidesMatch.Groups[1].Value, "'([^']+)'")) {
-            $Cap = $ItemMatch.Groups[1].Value
-            $Candidates.Add([pscustomobject]@{ Value = $Cap; ListItemText = $Cap; ToolTip = "Host entrypoint capability provided by $PluginId" })
+        $Sources = [Collections.Generic.List[string]]::new()
+        $Sources.Add($Text)
+        $RuntimePath = Join-Path $Dir 'Runtime.ps1'
+        if ([IO.File]::Exists($RuntimePath)) { $Sources.Add([IO.File]::ReadAllText($RuntimePath)) }
+        foreach ($SrcText in $Sources) {
+          $ProvidesMatch = [regex]::Match($SrcText, "(?s)Provides\s*=\s*@\(([^)]*)\)")
+          if ($ProvidesMatch.Success) {
+            foreach ($ItemMatch in [regex]::Matches($ProvidesMatch.Groups[1].Value, "'([^']+)'")) {
+              $Cap = $ItemMatch.Groups[1].Value
+              $Candidates.Add([pscustomobject]@{ Value = $Cap; ListItemText = $Cap; ToolTip = "Host entrypoint capability provided by $PluginId" })
+            }
           }
         }
       }

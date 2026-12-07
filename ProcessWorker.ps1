@@ -132,10 +132,6 @@ try {
   }
 
   $Registry.Seal()
-  $SourceBinding = $null
-  if ($Record.Config.Contains('Source')) {
-    $SourceBinding = Resolve-DumplingsTaskSource -Registry $Registry -TaskName $TaskName -Source $Record.Config.Source
-  }
 
   if ($WorkerHookContext.PluginRuntime) {
     PluginRuntime\Invoke-DumplingsPluginHook -Runtime $WorkerHookContext.PluginRuntime -Name 'worker:starting' -Context $WorkerHookContext
@@ -164,7 +160,6 @@ try {
     PluginRuntime   = $WorkerHookContext.PluginRuntime
     PluginRegistry  = $WorkerHookContext.PluginRegistry
     TaskRuntime     = $null
-    SourceBinding   = $SourceBinding
     InvocationError = $null
     Items           = [ordered]@{}
     HookName        = $null
@@ -175,7 +170,6 @@ try {
   $LegacyTask = $false
   try {
     $Global:DumplingsSessionStorage.TaskScope = $TaskScope
-    $Global:DumplingsSessionStorage.SourceBinding = $SourceBinding
     $Properties = @{ Name = $TaskName; Path = $Record.Path; Config = (Copy-DumplingsTaskConfiguration $Record.Config) }
     if ($Record.TaskPreset) {
       $TaskRuntime = TaskProviders\Start-DumplingsTaskPluginScope -TaskPreset $Record.TaskPreset -PluginLoad $PluginLoad -Scope $TaskScope
@@ -238,7 +232,6 @@ try {
       }
     }
   } finally {
-    $Global:DumplingsSessionStorage.Remove('SourceBinding')
     $Global:DumplingsSessionStorage.Remove('TaskScope')
     try {
       try { if ($TaskRuntime) { $TaskRuntime.Dispose() } }

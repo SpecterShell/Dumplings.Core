@@ -81,6 +81,9 @@ Describe 'Core/Index.ps1 and Core/Host.ps1 cold TabExpansion2 completion' {
     Set-Content -LiteralPath (Join-Path $Script:SyntheticRoot 'Preset.yaml') -Value "- id: store`n  name: core:plugin-store`n"
     Set-Content -LiteralPath (Join-Path $Script:SyntheticRoot 'local.patch.yml') -Value "- id: patch`n"
     Set-Content -LiteralPath (Join-Path $Script:SyntheticRoot 'Preference.yaml') -Value "CustomPrefFlag: true`nTimeout: 60`n"
+    $null = New-Item -Path (Join-Path $Script:SyntheticRoot 'Modules/Demo.Store/Plugins/Demo.Runner') -ItemType Directory -Force
+    Set-Content -LiteralPath (Join-Path $Script:SyntheticRoot 'Modules/Demo.Store/Plugins/Demo.Runner/Plugin.psd1') -Value "@{ Id = 'Demo.Runner'; Version = '1.0.0'; Activation = 'Host' }"
+    Set-Content -LiteralPath (Join-Path $Script:SyntheticRoot 'Modules/Demo.Store/Plugins/Demo.Runner/Runtime.ps1') -Value "@{ Provides = @('host.entrypoint', 'demo.entrypoint') }"
   }
 
   It 'completes Core/Index.ps1 -Name with quoting, tooltips, and substring/wildcard matching' {
@@ -125,15 +128,15 @@ Describe 'Core/Index.ps1 and Core/Host.ps1 cold TabExpansion2 completion' {
       $EntryIn = "& '$HostPath' -Entrypoint "
       $EntryMatches = (TabExpansion2 -inputScript $EntryIn -cursorColumn $EntryIn.Length).CompletionMatches
       @($EntryMatches.CompletionText) | Should -Contain 'host.entrypoint'
-      @($EntryMatches.CompletionText) | Should -Contain 'runner.task-loop'
+      @($EntryMatches.CompletionText) | Should -Contain 'demo.entrypoint'
 
-      $ParamIn = "& '$HostPath' -Params Dry"
+      $ParamIn = "& '$HostPath' -Params Time"
       $ParamMatches = (TabExpansion2 -inputScript $ParamIn -cursorColumn $ParamIn.Length).CompletionMatches
-      @($ParamMatches.CompletionText) | Should -Contain '-Dry'
+      @($ParamMatches.CompletionText) | Should -Contain '-Timeout'
 
-      $QuotedParamIn = "& '$HostPath' -Params '-Dry"
+      $QuotedParamIn = "& '$HostPath' -Params '-Time"
       $QuotedParamMatches = (TabExpansion2 -inputScript $QuotedParamIn -cursorColumn $QuotedParamIn.Length).CompletionMatches
-      @($QuotedParamMatches.CompletionText) | Should -Contain '-Dry'
+      @($QuotedParamMatches.CompletionText) | Should -Contain '-Timeout'
 
       $CustomPrefIn = "& '$HostPath' -Params CustomPref"
       $CustomPrefMatches = (TabExpansion2 -inputScript $CustomPrefIn -cursorColumn $CustomPrefIn.Length).CompletionMatches

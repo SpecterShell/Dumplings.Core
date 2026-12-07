@@ -127,7 +127,7 @@ function Invoke-DumplingsTaskLoop {
       foreach ($PlanEntry in $PluginPlan.Entries) {
         if (($PlanEntry.Activation ?? 'Eager') -ceq 'Host' -or -not $PlanEntry.Runtime) { continue }
         if ([IO.File]::Exists($PlanEntry.Runtime) -and
-          ([IO.File]::ReadAllText($PlanEntry.Runtime) -cmatch '\$Context\.On\(\s*[''"](?:runner:starting|runner:stopping|worker:before-forced-stop)[''"]')) {
+          ([IO.File]::ReadAllText($PlanEntry.Runtime) -cmatch '\$Context\.On\(\s*[''"](?:runner:starting|runner:stopping|task-loop:planned|worker:before-forced-stop)[''"]')) {
           $CoordinatorSeeds.Add($PlanEntry)
         }
       }
@@ -198,7 +198,6 @@ function Invoke-DumplingsTaskLoop {
       Performance              = $Performance
       TaskObservers            = if ($HostContext -and $HostContext.Contains('TaskObservers')) { $HostContext.TaskObservers } else { $null }
       Registry                 = $Registry
-      SourceBindings           = @{}
       WorkerScopes             = $null
       Tracker                  = (Open-DumplingsWokTaskTracker)
       IsParallel               = $ThrottleLimit -gt 1
@@ -234,17 +233,14 @@ function Invoke-DumplingsTaskLoop {
     }
     ModuleHooks\Invoke-DumplingsModuleHook -Plan $HookPlan -Name RunnerStarting -Context $RunnerHookContext
 
-    # Resolve every selected task before any worker starts. Sharing a provider never adds a task dependency.
+    # Seal the run-owned provider registry before notifying plugins that task planning is complete.
     $Registry.Seal()
-    foreach ($TaskName in $Plan.TaskNames) {
-      $Config = $Plan.Tasks[$TaskName].Config
-      if ($Config.Contains('Source')) {
-        $Context.SourceBindings[$TaskName] = Resolve-DumplingsTaskSource -Registry $Registry -TaskName $TaskName -Source $Config.Source
-      }
-    }
 
     if ($Runtime) {
       PluginRuntime\Invoke-DumplingsPluginHook -Runtime $Runtime -Name 'task-loop:planned' -Context $Context
+    }
+    if ($CoordinatorPluginRuntime) {
+      PluginRuntime\Invoke-DumplingsPluginHook -Runtime $CoordinatorPluginRuntime -Name 'task-loop:planned' -Context $Context
     }
 
     $WorkerScopes = $Context.WorkerScopes = $RunScope.CreateChild('workers')

@@ -105,12 +105,36 @@ param (
       $Raw = [Collections.Generic.List[object]]::new()
       foreach ($Pair in @(
           @{ Name = 'host.entrypoint'; Tip = 'Default primary Cordis host entrypoint capability' }
-          @{ Name = 'runner.task-loop'; Tip = 'Decoupled task-loop runner entrypoint provided by Runner.TaskLoop' }
         )) {
         if ($Seen.Add($Pair.Name)) { $Raw.Add($Pair) }
       }
-      $PluginsDir = Join-Path $PWD.ProviderPath 'Modules/Dumplings.Plugins/Plugins'
-      if ([IO.Directory]::Exists($PluginsDir)) {
+      $PluginDirs = [Collections.Generic.List[string]]::new()
+      $SeenDirs = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+      $PresetFile = Join-Path $PWD.ProviderPath 'Preset.yaml'
+      if ([IO.File]::Exists($PresetFile)) {
+        try {
+          foreach ($Line in [IO.File]::ReadLines($PresetFile)) {
+            if ($Line -match '^\s*(?:path|storePath)\s*:\s*[''"]?(?<Val>[^''"#\r\n]+)[''"]?') {
+              $P = $Matches.Val.Trim()
+              if ([string]::IsNullOrWhiteSpace($P)) { continue }
+              $Base = if ([IO.Path]::IsPathRooted($P)) { $P } else { Join-Path $PWD.ProviderPath $P }
+              $Sub = Join-Path $Base 'Plugins'
+              $TargetDir = if ([IO.Directory]::Exists($Sub)) { $Sub } else { $Base }
+              if ([IO.Directory]::Exists($TargetDir) -and $SeenDirs.Add($TargetDir)) { $PluginDirs.Add($TargetDir) }
+            }
+          }
+        } catch { $null = $_ }
+      }
+      $ModulesRoot = Join-Path $PWD.ProviderPath 'Modules'
+      if ([IO.Directory]::Exists($ModulesRoot)) {
+        try {
+          foreach ($ModSub in [IO.Directory]::EnumerateDirectories($ModulesRoot)) {
+            $Sub = Join-Path $ModSub 'Plugins'
+            if ([IO.Directory]::Exists($Sub) -and $SeenDirs.Add($Sub)) { $PluginDirs.Add($Sub) }
+          }
+        } catch { $null = $_ }
+      }
+      foreach ($PluginsDir in $PluginDirs) {
         foreach ($Dir in [IO.Directory]::EnumerateDirectories($PluginsDir)) {
           $Desc = Join-Path $Dir 'Plugin.psd1'
           if (-not [IO.File]::Exists($Desc)) { continue }
@@ -118,11 +142,17 @@ param (
             $Text = [IO.File]::ReadAllText($Desc)
             if ($Text -notmatch "Activation\s*=\s*'Host'") { continue }
             $Id = [IO.Path]::GetFileName($Dir)
-            $Prov = [regex]::Match($Text, "(?s)Provides\s*=\s*@\(([^)]*)\)")
-            if ($Prov.Success) {
-              foreach ($M in [regex]::Matches($Prov.Groups[1].Value, "'([^']+)'")) {
-                $Cap = $M.Groups[1].Value
-                if ($Seen.Add($Cap)) { $Raw.Add(@{ Name = $Cap; Tip = "Host entrypoint capability provided by $Id" }) }
+            $ScanTexts = [Collections.Generic.List[string]]::new()
+            $ScanTexts.Add($Text)
+            $RtFile = Join-Path $Dir 'Runtime.ps1'
+            if ([IO.File]::Exists($RtFile)) { $ScanTexts.Add([IO.File]::ReadAllText($RtFile)) }
+            foreach ($SrcText in $ScanTexts) {
+              $Prov = [regex]::Match($SrcText, "(?s)Provides\s*=\s*@\(([^)]*)\)")
+              if ($Prov.Success) {
+                foreach ($M in [regex]::Matches($Prov.Groups[1].Value, "'([^']+)'")) {
+                  $Cap = $M.Groups[1].Value
+                  if ($Seen.Add($Cap)) { $Raw.Add(@{ Name = $Cap; Tip = "Host entrypoint capability provided by $Id" }) }
+                }
               }
             }
           } catch { $null = $_ }
@@ -155,12 +185,7 @@ param (
       $Seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
       $Raw = [Collections.Generic.List[object]]::new()
       foreach ($Pair in @(
-          @{ Name = '-Dry'; Tip = 'Dry run mode (also consider -EnableWrite $false -EnableMessage $false)' }
-          @{ Name = '-Force'; Tip = 'Force task execution even when upstream version matches local state' }
           @{ Name = '-NoSkip'; Tip = 'Ignore Skip flag in task Config.yaml' }
-          @{ Name = '-EnableWrite'; Tip = 'Enable or disable state/file writes (Boolean)' }
-          @{ Name = '-EnableMessage'; Tip = 'Enable or disable messaging notifications (Boolean)' }
-          @{ Name = '-EnableSubmit'; Tip = 'Enable or disable WinGet PR submission (Boolean)' }
           @{ Name = '-Timeout'; Tip = 'Per-task execution timeout in seconds' }
           @{ Name = '-TaskRetryCount'; Tip = 'Number of automatic retries for failed tasks' }
           @{ Name = '-ThrottleLimit'; Tip = 'Maximum number of concurrent worker threads' }
