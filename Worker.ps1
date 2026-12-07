@@ -207,7 +207,8 @@ try {
           $Task.InvocationSucceeded = $false
           $Task.InvocationSkipped = $false
           $TaskHookContext.InvocationError = $_
-          $TaskErrors.Add($_.Exception.Message)
+          $ErrMsg = if (-not [string]::IsNullOrWhiteSpace($_.Exception.Message)) { $_.Exception.Message } else { [string]$_ }
+          $TaskErrors.Add($ErrMsg)
           Write-Log "A task lifecycle operation failed: $_" -Level Error
         } finally {
           try { ModuleHooks\Invoke-DumplingsModuleHook -Plan $TaskHookPlan -Name AfterTask -Context $TaskHookContext }
@@ -263,7 +264,8 @@ try {
       if ($PassThru -and !$LegacyTask) { $Snapshot = TaskProviders\New-DumplingsTaskSnapshot -Task $Task -Type $TaskType }
       $Outcome = if ($Task.InvocationSucceeded) { 'Succeeded' } elseif ($Task.InvocationSkipped) { 'Skipped' } else { 'Failed' }
     } catch {
-      $TaskErrors.Add($_.Exception.Message)
+      $ErrMsg = if (-not [string]::IsNullOrWhiteSpace($_.Exception.Message)) { $_.Exception.Message } else { [string]$_ }
+      $TaskErrors.Add($ErrMsg)
       Write-Log "Failed to initialize or execute task: $_" -Level Error
     } finally {
       if ($null -ne $TaskHookContext) {
