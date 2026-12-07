@@ -104,9 +104,7 @@ try {
     PluginRuntime\Invoke-DumplingsPluginHook -Runtime $WorkerHookContext.PluginRuntime -Name 'worker:starting' -Context $WorkerHookContext
   }
   ModuleHooks\Invoke-DumplingsModuleHook -Plan $Context.HookPlan -Name WorkerStarting -Context $WorkerHookContext
-  $TelemetrySampler = if ($Context.Storage -is [Collections.IDictionary] -and $Context.Storage.Contains('__DumplingsTelemetrySampler')) {
-    $Context.Storage['__DumplingsTelemetrySampler']
-  } else { $null }
+  $TaskObservers = if ($Context.Contains('TaskObservers')) { $Context.TaskObservers } else { $null }
   while ($true) {
     $StartedAt = [Diagnostics.Stopwatch]::GetTimestamp()
     $TaskName = $Context.Scheduler.Acquire($WokName)
@@ -115,7 +113,7 @@ try {
     $Context.Tracker[$WokName] = $TaskName
     $Global:DumplingsLogIdentifier = @($WokName, $TaskName)
     $StartedAt = [Diagnostics.Stopwatch]::GetTimestamp()
-    if ($null -ne $TelemetrySampler) { $TelemetrySampler.RecordTaskStart($TaskName, $WokName, $StartedAt) }
+    if ($null -ne $TaskObservers) { $TaskObservers.NotifyStart($TaskName, $WokName, $StartedAt) }
     $Task = $null
     $LegacyTask = $false
     $Snapshot = $null
@@ -249,7 +247,7 @@ try {
       }
       $null = $Context.Scheduler.Complete($WokName, $TaskName, $Outcome)
       if ($Context.Performance) { $Context.Performance.Record('TaskExecution', $StartedAt) }
-      if ($null -ne $TelemetrySampler) { $TelemetrySampler.RecordTaskComplete($TaskName, $Outcome, $StartedAt) }
+      if ($null -ne $TaskObservers) { $TaskObservers.NotifyComplete($TaskName, $WokName, $Outcome, $StartedAt) }
       if ($Snapshot) { Write-Output -InputObject $Snapshot }
       if ($LegacyTask -and $Task) {
         if ($PassThru) { Write-Output -InputObject $Task }

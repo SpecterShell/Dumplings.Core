@@ -8,7 +8,7 @@ $ExecutionSourcePath = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..' 'Ass
 AssemblyCache\Import-DumplingsManagedAssembly `
   -Name 'Dumplings.Core.Execution' `
   -Path $ExecutionSourcePath `
-  -RequiredType @('Dumplings.Core.ReadyTaskScheduler', 'Dumplings.Core.PerformanceRecorder', 'Dumplings.Core.CoreDataHelper', 'Dumplings.Core.TaskDependencyPlanner')
+  -RequiredType @('Dumplings.Core.ReadyTaskScheduler', 'Dumplings.Core.PerformanceRecorder', 'Dumplings.Core.TaskExecutionObserverRegistry', 'Dumplings.Core.CoreDataHelper', 'Dumplings.Core.TaskDependencyPlanner')
 
 $Script:YamlFastProbeState = 0 # 0 = unprobed, 1 = available, -1 = unavailable
 
@@ -108,6 +108,17 @@ function New-DumplingsPerformanceRecorder {
   [Dumplings.Core.PerformanceRecorder]::new()
 }
 
+function New-DumplingsTaskObserverRegistry {
+  <#
+  .SYNOPSIS
+    Create a thread-safe, runspace-free observer registry for worker task start and completion events.
+  .OUTPUTS
+    A TaskExecutionObserverRegistry that host plugins can subscribe to without coupling Core to plugins.
+  #>
+  param ()
+  [Dumplings.Core.TaskExecutionObserverRegistry]::new()
+}
+
 function Export-DumplingsPerformance {
   <#
   .SYNOPSIS
@@ -147,4 +158,4 @@ function Copy-DumplingsTaskConfiguration {
   return $Result
 }
 
-Export-ModuleMember -Function Initialize-DumplingsYamlFast, Read-DumplingsYamlDocument, New-DumplingsTaskScheduler, New-DumplingsPerformanceRecorder, Export-DumplingsPerformance, Copy-DumplingsTaskConfiguration
+Export-ModuleMember -Function Initialize-DumplingsYamlFast, Read-DumplingsYamlDocument, New-DumplingsTaskScheduler, New-DumplingsPerformanceRecorder, New-DumplingsTaskObserverRegistry, Export-DumplingsPerformance, Copy-DumplingsTaskConfiguration

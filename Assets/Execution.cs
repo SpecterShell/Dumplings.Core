@@ -321,6 +321,141 @@ namespace Dumplings.Core
     }
 
     /// <summary>
+    /// Thread-safe, runspace-free observer registry for worker task start and completion notifications.
+    /// Allows host plugins (such as telemetry) to observe task execution across worker threads without
+    /// coupling Core to any specific plugin.
+    /// </summary>
+    public sealed class TaskExecutionObserverRegistry
+    {
+        private sealed class ObserverEntry
+        {
+            public readonly Action<string, string, long> OnStart;
+            public readonly Action<string, string, string, long> OnComplete;
+
+            public ObserverEntry(Action<string, string, long> onStart, Action<string, string, string, long> onComplete)
+            {
+                OnStart = onStart;
+                OnComplete = onComplete;
+            }
+        }
+
+        private sealed class Subscription : IDisposable
+        {
+            private readonly TaskExecutionObserverRegistry _owner;
+            private readonly ObserverEntry _entry;
+            private int _disposed;
+
+            public Subscription(TaskExecutionObserverRegistry owner, ObserverEntry entry)
+            {
+                _owner = owner;
+                _entry = entry;
+            }
+
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                {
+                    _owner.Unregister(_entry);
+                }
+            }
+        }
+
+        private readonly object _gate = new object();
+        private volatile ObserverEntry[] _entries = Array.Empty<ObserverEntry>();
+
+        public int Count => _entries.Length;
+
+        public IDisposable Register(
+            Action<string, string, long> onStart,
+            Action<string, string, string, long> onComplete)
+        {
+            if (onStart == null && onComplete == null)
+            {
+                throw new ArgumentException("At least one task observer callback must be provided.");
+            }
+
+            var entry = new ObserverEntry(onStart, onComplete);
+            lock (_gate)
+            {
+                var current = _entries;
+                var next = new ObserverEntry[current.Length + 1];
+                if (current.Length > 0)
+                {
+                    Array.Copy(current, next, current.Length);
+                }
+                next[current.Length] = entry;
+                _entries = next;
+            }
+
+            return new Subscription(this, entry);
+        }
+
+        private void Unregister(ObserverEntry target)
+        {
+            lock (_gate)
+            {
+                var current = _entries;
+                int index = Array.IndexOf(current, target);
+                if (index < 0)
+                {
+                    return;
+                }
+
+                if (current.Length == 1)
+                {
+                    _entries = Array.Empty<ObserverEntry>();
+                    return;
+                }
+
+                var next = new ObserverEntry[current.Length - 1];
+                if (index > 0)
+                {
+                    Array.Copy(current, 0, next, 0, index);
+                }
+                if (index < current.Length - 1)
+                {
+                    Array.Copy(current, index + 1, next, index, current.Length - index - 1);
+                }
+                _entries = next;
+            }
+        }
+
+        public void NotifyStart(string taskName, string workerName, long startedTimestamp)
+        {
+            var snapshot = _entries;
+            if (snapshot.Length == 0)
+            {
+                return;
+            }
+
+            for (int i = 0; i < snapshot.Length; i++)
+            {
+                var cb = snapshot[i].OnStart;
+                if (cb == null) continue;
+                try { cb(taskName, workerName, startedTimestamp); }
+                catch { }
+            }
+        }
+
+        public void NotifyComplete(string taskName, string workerName, string outcome, long startedTimestamp)
+        {
+            var snapshot = _entries;
+            if (snapshot.Length == 0)
+            {
+                return;
+            }
+
+            for (int i = 0; i < snapshot.Length; i++)
+            {
+                var cb = snapshot[i].OnComplete;
+                if (cb == null) continue;
+                try { cb(taskName, workerName, outcome, startedTimestamp); }
+                catch { }
+            }
+        }
+    }
+
+    /// <summary>
     /// Compiled data-cloning, preset-merging, audit-redaction, and task-snapshot helpers
     /// replacing hot recursive PowerShell loops in Core libraries.
     /// </summary>

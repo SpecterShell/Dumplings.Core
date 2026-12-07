@@ -189,6 +189,7 @@ function Start-DumplingsHost {
       CachePath              = $null
       OutputPath             = $null
       Performance            = $null
+      TaskObservers          = (New-DumplingsTaskObserverRegistry)
       Scope                  = $HostScope
       Registry               = $Registry
       Runtime                = $null

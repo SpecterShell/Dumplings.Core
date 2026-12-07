@@ -147,4 +147,33 @@ Describe 'Execution context and measurement contracts' {
     Export-DumplingsPerformance $null $Path
     Test-Path -LiteralPath $Path | Should -BeFalse
   }
+
+  It 'dispatches task execution observer callbacks with fault isolation and disposable unsubscription' {
+    $Registry = New-DumplingsTaskObserverRegistry
+    $Events = [Collections.Generic.List[string]]::new()
+
+    $BadSub = $Registry.Register(
+      [Action[string, string, long]] { param($t, $w, $s) throw 'observer boom' },
+      [Action[string, string, string, long]] { param($t, $w, $o, $s) throw 'complete boom' }
+    )
+    $GoodSub = $Registry.Register(
+      [Action[string, string, long]] { param($t, $w, $s) $Events.Add("start:${w}:${t}") },
+      [Action[string, string, string, long]] { param($t, $w, $o, $s) $Events.Add("complete:${w}:${t}:${o}") }
+    )
+
+    try {
+      $Registry.Count | Should -Be 2
+      $Registry.NotifyStart('Contoso.App', 'DumplingsWok0', 123L)
+      $Registry.NotifyComplete('Contoso.App', 'DumplingsWok0', 'Succeeded', 123L)
+      $Events | Should -BeExactly @('start:DumplingsWok0:Contoso.App', 'complete:DumplingsWok0:Contoso.App:Succeeded')
+    } finally {
+      $BadSub.Dispose()
+      $GoodSub.Dispose()
+      $GoodSub.Dispose()
+    }
+
+    $Registry.Count | Should -Be 0
+    $Registry.NotifyStart('Contoso.After', 'DumplingsWok0', 456L)
+    $Events.Count | Should -Be 2
+  }
 }
