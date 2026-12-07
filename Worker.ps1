@@ -115,7 +115,7 @@ try {
     $Context.Tracker[$WokName] = $TaskName
     $Global:DumplingsLogIdentifier = @($WokName, $TaskName)
     $StartedAt = [Diagnostics.Stopwatch]::GetTimestamp()
-    if ($null -ne $TelemetrySampler) { $TelemetrySampler.RecordTaskStart($TaskName, $StartedAt) }
+    if ($null -ne $TelemetrySampler) { $TelemetrySampler.RecordTaskStart($TaskName, $WokName, $StartedAt) }
     $Task = $null
     $LegacyTask = $false
     $Snapshot = $null

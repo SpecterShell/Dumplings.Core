@@ -303,7 +303,7 @@ function Invoke-DumplingsTaskLoop {
 
           $Proc = [Diagnostics.Process]::Start($StartInfo)
           $TaskStartedAt = [Diagnostics.Stopwatch]::GetTimestamp()
-          if ($null -ne $TelemetrySampler) { $TelemetrySampler.RecordTaskStart($NextTask, $TaskStartedAt) }
+          if ($null -ne $TelemetrySampler) { $TelemetrySampler.RecordTaskStart($NextTask, $SlotName, $TaskStartedAt) }
           $ActiveProcesses.Add(@{
               SlotId     = $SlotId
               WorkerName = $SlotName
