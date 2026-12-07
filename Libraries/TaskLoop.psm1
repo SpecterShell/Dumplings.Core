@@ -276,6 +276,9 @@ function Invoke-DumplingsTaskLoop {
       foreach ($Slot in 0..($ThrottleLimit - 1)) { $FreeSlots.Enqueue($Slot) }
       $Seq = 0
       $ForcedHookFired = $false
+      $TelemetrySampler = if ($Context.Storage -is [Collections.IDictionary] -and $Context.Storage.Contains('__DumplingsTelemetrySampler')) {
+        $Context.Storage['__DumplingsTelemetrySampler']
+      } else { $null }
 
       while ($Scheduler.CompletedCount -lt $Scheduler.Count) {
         while ($FreeSlots.Count -gt 0) {
@@ -300,6 +303,7 @@ function Invoke-DumplingsTaskLoop {
 
           $Proc = [Diagnostics.Process]::Start($StartInfo)
           $TaskStartedAt = [Diagnostics.Stopwatch]::GetTimestamp()
+          if ($null -ne $TelemetrySampler) { $TelemetrySampler.RecordTaskStart($NextTask, $TaskStartedAt) }
           $ActiveProcesses.Add(@{
               SlotId     = $SlotId
               WorkerName = $SlotName
@@ -343,6 +347,7 @@ function Invoke-DumplingsTaskLoop {
               }
               $null = $Scheduler.Complete($Entry.WorkerName, $Entry.TaskName, $Outcome)
               if ($Performance) { $Performance.Record('TaskExecution', $Entry.StartedAt) }
+              if ($null -ne $TelemetrySampler) { $TelemetrySampler.RecordTaskComplete($Entry.TaskName, $Outcome, $Entry.StartedAt) }
               $FreeSlots.Enqueue($Entry.SlotId)
             }
             if ($PassThru -and $null -ne $Snapshot) { Write-Output -InputObject $Snapshot }
@@ -377,6 +382,7 @@ function Invoke-DumplingsTaskLoop {
               }
               $Scheduler.FailWorker($Entry.WorkerName)
               if ($Performance) { $Performance.Record('TaskExecution', $Entry.StartedAt) }
+              if ($null -ne $TelemetrySampler) { $TelemetrySampler.RecordTaskComplete($Entry.TaskName, 'TimedOut', $Entry.StartedAt) }
               $FreeSlots.Enqueue($Entry.SlotId)
             }
           }
