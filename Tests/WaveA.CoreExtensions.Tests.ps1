@@ -261,4 +261,271 @@ Set-Content -LiteralPath (Join-Path $Global:DumplingsOutput 'blocked-ran.txt') '
       Pop-Location
     }
   }
+
+  It 'hands off bounded per-producer task exports (including empty/singleton arrays, Count=0 key, and ordinal producer names) in <Mode> with PassThru off' -ForEach @(
+    @{ Mode = 'ThreadJob' }
+    @{ Mode = 'Process' }
+  ) {
+    $ProdA = (New-Item -ItemType Directory -Path (Join-Path $Root 'Tasks/ProdA')).FullName
+    $ProdB = (New-Item -ItemType Directory -Path (Join-Path $Root 'Tasks/ProdB')).FullName
+    $Consumer = (New-Item -ItemType Directory -Path (Join-Path $Root 'Tasks/Consumer')).FullName
+    $FailProd = (New-Item -ItemType Directory -Path (Join-Path $Root 'Tasks/FailProd')).FullName
+    $FailDep = (New-Item -ItemType Directory -Path (Join-Path $Root 'Tasks/FailDep')).FullName
+
+    Set-Content -LiteralPath (Join-Path $ProdA 'Config.yaml') 'Type: SimpleTask'
+    Set-Content -LiteralPath (Join-Path $ProdA 'Script.ps1') @'
+param($Context)
+Publish-DumplingsTaskExport -Key 'SharedValue' -Value 42
+Publish-DumplingsTaskExport -Key 'OnlyA' -Value ([pscustomobject]@{ Origin = 'A' })
+Publish-DumplingsTaskExport -Key 'EmptyArr' -Value @()
+Publish-DumplingsTaskExport -Key 'SingleArr' -Value @('solo')
+Publish-DumplingsTaskExport -Key 'Count' -Value 0
+'@
+    Set-Content -LiteralPath (Join-Path $ProdB 'Config.yaml') 'Type: SimpleTask'
+    Set-Content -LiteralPath (Join-Path $ProdB 'Script.ps1') @'
+param($Context)
+Publish-DumplingsTaskExport -Key 'SharedValue' -Value 99
+Publish-DumplingsTaskExport -Key 'Count' -Value 0
+'@
+    Set-Content -LiteralPath (Join-Path $Consumer 'Config.yaml') "Type: SimpleTask`nDependsOn:`n  - ProdA`n  - ProdB"
+    Set-Content -LiteralPath (Join-Path $Consumer 'Script.ps1') @'
+param($Context)
+$AmbiguousErr = $null
+try { $null = Get-DumplingsTaskExport -Key 'SharedValue' } catch { $AmbiguousErr = $_.Exception.Message }
+$FromA = Get-DumplingsTaskExport -From 'ProdA' -Key 'SharedValue'
+$FromB = Get-DumplingsTaskExport -From 'ProdB' -Key 'SharedValue'
+$OnlyA = Get-DumplingsTaskExport -Key 'OnlyA'
+$EmptyArr = Get-DumplingsTaskExport -From 'ProdA' -Key 'EmptyArr'
+$SingleArr = Get-DumplingsTaskExport -From 'ProdA' -Key 'SingleArr'
+$CountKeyVal = Get-DumplingsTaskExport -From 'ProdB' -Key 'Count'
+$AllExports = Get-DumplingsTaskExport
+@{
+  FromA            = $FromA
+  FromB            = $FromB
+  OnlyAOrigin      = $OnlyA.Origin
+  EmptyIsArray     = ($EmptyArr -is [array] -and $EmptyArr.Length -eq 0)
+  SingleIsArray    = ($SingleArr -is [array] -and $SingleArr.Length -eq 1 -and $SingleArr[0] -eq 'solo')
+  CountKeyVal      = $CountKeyVal
+  AllHasBoth       = ($AllExports.Contains('ProdA') -and $AllExports.Contains('ProdB') -and -not $AllExports.Contains('proda'))
+  AmbiguousErr     = $AmbiguousErr
+} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Global:DumplingsOutput 'exports.json')
+'@
+    Set-Content -LiteralPath (Join-Path $FailProd 'Config.yaml') 'Type: SimpleTask'
+    Set-Content -LiteralPath (Join-Path $FailProd 'Script.ps1') @'
+param($Context)
+Publish-DumplingsTaskExport -Key 'Leaked' -Value 'must-not-commit'
+throw 'intentional producer failure'
+'@
+    Set-Content -LiteralPath (Join-Path $FailDep 'Config.yaml') "Type: SimpleTask`nDependsOn: FailProd"
+    Set-Content -LiteralPath (Join-Path $FailDep 'Script.ps1') @'
+param($Context)
+Set-Content -LiteralPath (Join-Path $Global:DumplingsOutput 'faildep-ran.txt') 'unexpected'
+'@
+
+    Push-Location -LiteralPath $Root
+    try {
+      $null = & (Join-Path $CoreRoot 'Index.ps1') -PresetPath (Join-Path $Root 'Preset.yaml') -WorkerIsolation $Mode -ThrottleLimit 2
+      $Out = Get-Content -LiteralPath (Join-Path $Root 'Outputs/exports.json') -Raw | ConvertFrom-Json
+      $Out.FromA | Should -Be 42
+      $Out.FromB | Should -Be 99
+      $Out.OnlyAOrigin | Should -BeExactly 'A'
+      $Out.EmptyIsArray | Should -BeTrue
+      $Out.SingleIsArray | Should -BeTrue
+      $Out.CountKeyVal | Should -Be 0
+      $Out.AllHasBoth | Should -BeTrue
+      $Out.AmbiguousErr | Should -Match 'exported by multiple dependencies'
+      Test-Path -LiteralPath (Join-Path $Root 'Outputs/faildep-ran.txt') | Should -BeFalse
+    } finally {
+      Pop-Location
+    }
+  }
+
+  It 'rejects expired RPC requests before handler execution and rejects bad tokens and truncated frames' {
+    Import-Module (Join-Path $CoreRoot 'Libraries/CoordinatorRpc.psm1') -Force
+    $Broker = New-DumplingsCoordinatorRpcBroker
+    try {
+      $HandlerCalls = [Collections.Generic.List[string]]::new()
+      Register-DumplingsCoordinatorRpcHandler -Broker $Broker -Method 'side.effect' -Handler {
+        param($p)
+        $HandlerCalls.Add([string]$p['Tag'])
+        @{ Ok = $true }
+      }.GetNewClosure()
+
+      # 1. Client times out after 250ms while coordinator has NOT drained yet -> draining later must NOT run handler!
+      $ClientJob = Start-ThreadJob {
+        param($Lib, $Pipe, $Tok)
+        Import-Module $Lib -Force
+        Set-DumplingsCoordinatorRpcClient -PipeName $Pipe -AuthToken $Tok
+        try {
+          $null = Invoke-DumplingsCoordinatorRpc -Method 'side.effect' -Params @{ Tag = 'stale' } -TimeoutMilliseconds 250
+          'unexpected-success'
+        } catch {
+          $_.Exception.Message
+        }
+      } -ArgumentList (Join-Path $CoreRoot 'Libraries/CoordinatorRpc.psm1'), $Broker.PipeName, $Broker.AuthToken
+      $ErrMsg = $ClientJob | Receive-Job -Wait -AutoRemoveJob
+      $ErrMsg | Should -Match 'Timed out'
+      Start-Sleep -Milliseconds 150
+      $null = Invoke-DumplingsCoordinatorRpcDrain -Broker $Broker
+      $HandlerCalls.Count | Should -Be 0
+
+      # 2. Bad auth token rejected
+      Set-DumplingsCoordinatorRpcClient -PipeName $Broker.PipeName -AuthToken '00000000000000000000000000000000'
+      try {
+        { Invoke-DumplingsCoordinatorRpc -Method 'side.effect' -Params @{ Tag = 'bad' } -TimeoutMilliseconds 2000 } | Should -Throw '*Unauthorized*'
+      } finally {
+        Clear-DumplingsCoordinatorRpcClient
+      }
+      $HandlerCalls.Count | Should -Be 0
+
+      # 3. Truncated frame (EOF without newline) dropped cleanly without crashing server
+      $RawPipe = [IO.Pipes.NamedPipeClientStream]::new('.', $Broker.PipeName, [IO.Pipes.PipeDirection]::InOut, [IO.Pipes.PipeOptions]::CurrentUserOnly)
+      try {
+        $RawPipe.Connect(2000)
+        $Bytes = [Text.Encoding]::UTF8.GetBytes('{"token":"' + $Broker.AuthToken + '","method":"side.effect"}')
+        $RawPipe.Write($Bytes, 0, $Bytes.Length)
+        $RawPipe.Flush()
+      } finally {
+        $RawPipe.Dispose()
+      }
+      Start-Sleep -Milliseconds 100
+      $null = Invoke-DumplingsCoordinatorRpcDrain -Broker $Broker
+      $HandlerCalls.Count | Should -Be 0
+    } finally {
+      $Broker.Server.Dispose()
+    }
+  }
+
+  It 'arbitrates competing claims, drains accepted messages, and records task statuses via the Coordinator IPC broker in Process mode' {
+    $BrokerDir = (New-Item -ItemType Directory -Path (Join-Path $Store 'Proc.BrokerFixture') -Force).FullName
+    Set-Content -LiteralPath (Join-Path $BrokerDir 'README.md') '# Proc.BrokerFixture'
+    Set-Content -LiteralPath (Join-Path $BrokerDir 'LICENSE') 'Apache-2.0'
+    Set-Content -LiteralPath (Join-Path $BrokerDir 'Plugin.psd1') @'
+@{
+  Id = 'Proc.BrokerFixture'; Version = '1.0.0'; Description = 'Fake delivery broker fixture'
+  License = 'Apache-2.0'; PowerShellVersion = '7.4'; Dependencies = @(); Modules = @(); Runtime = 'Runtime.ps1'
+}
+'@
+    Set-Content -LiteralPath (Join-Path $BrokerDir 'Runtime.ps1') @'
+@{
+  Apply = {
+    param($Context)
+    $Context.On('runner:starting', {
+      param($EventContext)
+      $EventContext.Storage['FakeClaims'] = [Collections.Concurrent.ConcurrentDictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)
+      $EventContext.Storage['FakeMessages'] = [Collections.Concurrent.ConcurrentQueue[string]]::new()
+      $EventContext.Storage['FakeStatuses'] = [Collections.Concurrent.ConcurrentDictionary[string, string]]::new([StringComparer]::Ordinal)
+      if ($EventContext.Contains('CoordinatorRpc') -and $null -ne $EventContext.CoordinatorRpc) {
+        $Claims = $EventContext.Storage['FakeClaims']
+        $Msgs = $EventContext.Storage['FakeMessages']
+        $Statuses = $EventContext.Storage['FakeStatuses']
+        Register-DumplingsCoordinatorRpcHandler -Broker $EventContext.CoordinatorRpc -Method 'fake.claim' -Handler {
+          param($p)
+          $Key = [string]$p['Key']; $Owner = [string]$p['Owner']
+          if ($Claims.TryAdd($Key, $Owner)) { return @{ Acquired = $true; Owner = $Owner } }
+          $Existing = $null; $null = $Claims.TryGetValue($Key, [ref]$Existing)
+          return @{ Acquired = ($Existing -ceq $Owner); Owner = $Existing }
+        }.GetNewClosure()
+        Register-DumplingsCoordinatorRpcHandler -Broker $EventContext.CoordinatorRpc -Method 'fake.enqueue' -Handler {
+          param($p)
+          $Msgs.Enqueue([string]$p['Text'])
+          return @{ Accepted = $true }
+        }.GetNewClosure()
+        Register-DumplingsCoordinatorRpcHandler -Broker $EventContext.CoordinatorRpc -Method 'fake.status' -Handler {
+          param($p)
+          $Statuses[[string]$p['TaskName']] = [string]$p['Outcome']
+          return @{ Saved = $true }
+        }.GetNewClosure()
+      }
+    })
+    $Context.On('task:completed', {
+      param($EventContext)
+      if ((Get-Command -Name Test-DumplingsCoordinatorRpc -ErrorAction Ignore) -and (Test-DumplingsCoordinatorRpc)) {
+        $null = Invoke-DumplingsCoordinatorRpc -Method 'fake.status' -Params @{
+          TaskName = $EventContext.TaskName
+          Outcome  = [string]$EventContext.Outcome
+        }
+      }
+    })
+    $Context.On('runner:stopping', {
+      param($EventContext)
+      $Summary = [ordered]@{
+        Claims   = [ordered]@{}
+        Messages = @($EventContext.Storage['FakeMessages'].ToArray() | Sort-Object)
+        Statuses = [ordered]@{}
+      }
+      foreach ($K in @($EventContext.Storage['FakeClaims'].Keys | Sort-Object)) { $Summary.Claims[$K] = $EventContext.Storage['FakeClaims'][$K] }
+      foreach ($K in @($EventContext.Storage['FakeStatuses'].Keys | Sort-Object)) { $Summary.Statuses[$K] = $EventContext.Storage['FakeStatuses'][$K] }
+      $Summary | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $EventContext.OutputPath 'broker-summary.json')
+    })
+  }
+}
+'@
+    Set-Content -LiteralPath (Join-Path $Root 'Preset.yaml') @'
+- id: store
+  name: core:plugin-store
+  config:
+    path: Store
+- id: tasks
+  name: Proc.Tasks
+- id: broker
+  name: Proc.BrokerFixture
+'@
+    foreach ($Name in 'ClaimOne', 'ClaimTwo') {
+      $Dir = (New-Item -ItemType Directory -Path (Join-Path $Root "Tasks/$Name")).FullName
+      Set-Content -LiteralPath (Join-Path $Dir 'Config.yaml') 'Type: SimpleTask'
+      Set-Content -LiteralPath (Join-Path $Dir 'Script.ps1') @"
+param(`$Context)
+`$Res = Invoke-DumplingsCoordinatorRpc -Method 'fake.claim' -Params @{ Key = 'Contoso.App'; Owner = `$Context.Name }
+`$null = Invoke-DumplingsCoordinatorRpc -Method 'fake.enqueue' -Params @{ Text = "`$(`$Context.Name):acquired=`$(`$Res.Acquired)" }
+"@
+    }
+
+    Push-Location -LiteralPath $Root
+    try {
+      $null = & (Join-Path $CoreRoot 'Index.ps1') -PresetPath (Join-Path $Root 'Preset.yaml') -WorkerIsolation Process -ThrottleLimit 2
+      $Summary = Get-Content -LiteralPath (Join-Path $Root 'Outputs/broker-summary.json') -Raw | ConvertFrom-Json
+      $Summary.Claims.'Contoso.App' | Should -BeIn @('ClaimOne', 'ClaimTwo')
+      $AcquiredMsgs = @($Summary.Messages | Where-Object { $_ -like '*:acquired=True' })
+      $SkippedMsgs = @($Summary.Messages | Where-Object { $_ -like '*:acquired=False' })
+      $AcquiredMsgs.Count | Should -Be 1
+      $SkippedMsgs.Count | Should -Be 1
+      $Summary.Statuses.ClaimOne | Should -BeExactly 'Succeeded'
+      $Summary.Statuses.ClaimTwo | Should -BeExactly 'Succeeded'
+    } finally {
+      Pop-Location
+    }
+  }
+
+  It 'treats corrupt CLIXML and abrupt worker exits as failures without leaking exports or breaking unrelated tasks' {
+    $Bad = (New-Item -ItemType Directory -Path (Join-Path $Root 'Tasks/BadXml')).FullName
+    $Good = (New-Item -ItemType Directory -Path (Join-Path $Root 'Tasks/GoodTask')).FullName
+    Set-Content -LiteralPath (Join-Path $Bad 'Config.yaml') 'Type: SimpleTask'
+    # Write corrupt CLIXML directly into the process result file and exit immediately
+    Set-Content -LiteralPath (Join-Path $Bad 'Script.ps1') @'
+param($Context)
+Publish-DumplingsTaskExport -Key 'BadLeak' -Value 'nope'
+$ArgsLine = [Environment]::GetCommandLineArgs()
+$Idx = [Array]::IndexOf($ArgsLine, '-ResultPath')
+if ($Idx -ge 0 -and ($Idx + 1) -lt $ArgsLine.Length) {
+  Set-Content -LiteralPath $ArgsLine[$Idx + 1] -Value '<<<corrupt-clixml'
+}
+[Environment]::Exit(0)
+'@
+    Set-Content -LiteralPath (Join-Path $Good 'Config.yaml') 'Type: SimpleTask'
+    Set-Content -LiteralPath (Join-Path $Good 'Script.ps1') @'
+param($Context)
+Set-Content -LiteralPath (Join-Path $Global:DumplingsOutput 'good-ok.txt') 'ok'
+'@
+
+    Push-Location -LiteralPath $Root
+    try {
+      $Snapshots = @(& (Join-Path $CoreRoot 'Index.ps1') -PresetPath (Join-Path $Root 'Preset.yaml') -WorkerIsolation Process -ThrottleLimit 2 -PassThru)
+      Test-Path -LiteralPath (Join-Path $Root 'Outputs/good-ok.txt') | Should -BeTrue
+      ($Snapshots | Where-Object Name -EQ 'GoodTask').InvocationSucceeded | Should -BeTrue
+      ($Snapshots | Where-Object Name -EQ 'BadXml') | Should -BeNullOrEmpty
+    } finally {
+      Pop-Location
+    }
+  }
 }

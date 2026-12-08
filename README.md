@@ -172,13 +172,13 @@ Startup and `BeforeTask` hooks run in dependency order and stop on the first fai
 
 ## Providers and resource ownership
 
-A plugin or module can register shared services in its `runner:starting` / `RunnerStarting` hook. Once all startup hooks return, Core seals the run-owned `ProviderRegistry` and invokes `task-loop:planned` so plugins (such as `Source.Core` for package source providers) can validate and bind task-level configuration before any worker starts.
+A plugin or module can register shared services in its `providers:register` hook (which runs once for the coordinator and once per `ProcessWorker` child process before `$Registry.Seal()`), or in `runner:starting` / `RunnerStarting` for coordinator-only `ThreadJob` providers. Once startup hooks return, Core seals the `ProviderRegistry` and invokes `task-loop:planned` so plugins (such as `Source.Core` for package source providers) can validate and bind task-level configuration before any worker starts.
 
-For example, a plugin can register a shared HTTP client owned by the run scope:
+For example, a plugin can register a shared HTTP client owned by the registry's resource scope:
 
 ```powershell
 # Plugins/Example/Runtime.ps1
-$Context.On('runner:starting', {
+$Context.On('providers:register', {
   param($EventContext)
   $client = [Net.Http.HttpClient]::new()
   $EventContext.Scope.Own($client)
@@ -258,7 +258,7 @@ Dispatches can overlap. Make handlers, shared services, and payloads safe for th
 
 ## Concurrency and timeouts
 
-With `ThrottleLimit` greater than one, Core starts named thread jobs (when `-WorkerIsolation` is `ThreadJob`, the default) or isolated child processes (`-WorkerIsolation Process` via `ProcessWorker.ps1`), sharing the ready-task scheduler, run context, storage, and worker diagnostics. `Timeout` limits how long the coordinator waits for these jobs in seconds (default `3000`); it does not bound individual task elapsed time. It does not apply to the inline worker at `ThrottleLimit 1`. At forced shutdown, Core reports worker task diagnostics, cancels scheduling, runs forced-stop hooks if jobs remain active, then stops and removes the jobs.
+With `ThrottleLimit` greater than one, Core starts named thread jobs when `-WorkerIsolation` is `ThreadJob` (the default), sharing the ready-task scheduler, run context, `$Global:DumplingsStorage`, and worker diagnostics; `Timeout` limits how long the coordinator waits for these jobs in seconds (default `3000`, whole-run, not per-task, and does not apply to the inline worker at `ThrottleLimit 1`). With `-WorkerIsolation Process` (`ProcessWorker.ps1`), each task runs in a supervised child `pwsh` process with a per-task `Timeout` deadline (killing the process tree on timeout), its own worker-local `ProviderRegistry` populated via the `providers:register` hook, bounded per-producer data handoff via `Publish-DumplingsTaskExport` / `Get-DumplingsTaskExport`, and an authenticated local IPC broker (`Libraries/CoordinatorRpc.psm1`) for coordinator-owned operations such as exclusive claims, queued messaging, and completion status records. At forced shutdown, Core reports worker task diagnostics, cancels scheduling, runs forced-stop hooks if workers remain active, then stops and removes the workers.
 
 Compiled C# sources and pinned NuGet assemblies use content-hash disk caches outside Git (`$env:DUMPLINGS_ASSEMBLY_CACHE`, defaulting to `$env:LOCALAPPDATA/Dumplings/AssemblyCache` on Windows or `~/.cache/dumplings/assemblies` on Linux/macOS; `$env:DUMPLINGS_NUGET_CACHE` for `NuGetPackages.psd1` downloads with offline local fallbacks).
 
@@ -270,7 +270,8 @@ Compiled C# sources and pinned NuGet assemblies use content-hash disk caches out
 | --- | --- |
 | `AssemblyCache.psm1` | Content-hash C# assembly disk cache (`DUMPLINGS_ASSEMBLY_CACHE`) shared by Core and plugins. |
 | `Completion.psm1` | Cold-safe `[ArgumentCompleter]` helpers and `Register-DumplingsArgumentCompleter` for Core, `Utilities/Testing`, and plugins. |
-| `Execution.psm1` | Ready-task scheduling, task configuration copies (`Assets/Execution.cs` `CoreDataHelper`), and sanitized performance measurements. |
+| `CoordinatorRpc.psm1` | Authenticated cross-platform local IPC broker (`Assets/IpcBroker.cs`) bridging child `ProcessWorker` requests to coordinator-registered plugin handlers. |
+| `Execution.psm1` | Ready-task scheduling, detached configuration/payload copies (`Assets/Execution.cs` `CoreDataHelper`), dynamic task spawning (`Add-DumplingsTask`), per-producer task exports (`Publish-DumplingsTaskExport` / `Get-DumplingsTaskExport`), and sanitized performance measurements. |
 | `Framework.psm1` | Source provider registration, task binding and invocation over the managed provider registry and resource scopes. |
 | `Host.psm1` | Primary Cordis host entrypoint (`Start-DumplingsHost`), `host:bootstrap`/`host:starting`/`host:stopping` lifecycle, preset audit (`Format-DumplingsPresetAudit`), and `core.host` service. |
 | `Logging.psm1` | Shared runner and task log rendering (`Set-DumplingsLogSink` / `Get-DumplingsLogSink`). |

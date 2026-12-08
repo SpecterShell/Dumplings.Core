@@ -788,6 +788,12 @@ function Invoke-DumplingsPluginHook {
     for ($i = 0; $i -lt $Steps.Length; $i++) {
       $Step = $Steps[$i]
       $Instance = $Step.Fiber.WrapperContext
+      if ($Name -ceq 'providers:register' -and $null -ne $Runtime.ModuleLoader) {
+        $TargetOwner = if ($Instance.OwnerId) { $Instance.OwnerId } else { $Instance.Id }
+        if ($TargetOwner -notlike 'host.*' -and $TargetOwner -notlike 'core:*') {
+          $Instance.LoadModules()
+        }
+      }
       $Result = $Instance.InvokeHook($Name, [scriptblock]$Step.Handler, @($Context, $Instance), $Notify)
       if (-not $Notify -and $null -ne $Result -and ($Result -isnot [bool] -or $Result)) { return , $Result }
     }

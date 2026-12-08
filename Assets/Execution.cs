@@ -11,6 +11,7 @@ using System.Linq.Expressions;
 using System.Management.Automation;
 using System.Numerics;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -569,6 +570,15 @@ namespace Dumplings.Core
     /// </summary>
     public static class CoreDataHelper
     {
+        private sealed class ReferenceEqualityComparer : IEqualityComparer<object>
+        {
+            public static readonly ReferenceEqualityComparer Instance = new ReferenceEqualityComparer();
+
+            bool IEqualityComparer<object>.Equals(object x, object y) => ReferenceEquals(x, y);
+
+            int IEqualityComparer<object>.GetHashCode(object obj) => RuntimeHelpers.GetHashCode(obj);
+        }
+
         private static object Unwrap(object value)
         {
             if (value is PSObject pso && !(pso.BaseObject is PSCustomObject))
@@ -576,27 +586,323 @@ namespace Dumplings.Core
             return value;
         }
 
-        /// <summary>Deep-copies dictionaries and lists into detached OrderedDictionary/object[] graphs.</summary>
+        private static bool IsWireSafeScalar(object raw, bool wireSafe)
+        {
+            if (raw is string || raw is bool || raw is char
+                || raw is byte || raw is sbyte || raw is short || raw is ushort
+                || raw is int || raw is uint || raw is long || raw is ulong
+                || raw is float || raw is double || raw is decimal
+                || raw is DateTime || raw is TimeSpan || raw is Guid
+                || raw is Uri || raw is Version)
+            {
+                return true;
+            }
+            if (!wireSafe && (raw is DateTimeOffset || raw is Enum))
+                return true;
+            return false;
+        }
+
+        private static bool IsUnsupportedCustomMember(PSMemberInfo member, bool allowNoteProperty)
+        {
+            if (!member.IsInstance) return false;
+            switch (member.MemberType)
+            {
+                case PSMemberTypes.NoteProperty:
+                    return !allowNoteProperty;
+                case PSMemberTypes.ScriptProperty:
+                case PSMemberTypes.AliasProperty:
+                case PSMemberTypes.CodeProperty:
+                case PSMemberTypes.ScriptMethod:
+                case PSMemberTypes.CodeMethod:
+                case PSMemberTypes.PropertySet:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        private static PSObject ClonePSCustomObject(PSObject pso, HashSet<object> visiting, bool strict, string path, int depth, int maxDepth, bool wireSafe)
+        {
+            if (!visiting.Add(pso))
+                throw new InvalidOperationException(strict
+                    ? $"Circular reference detected in payload at '{path}'."
+                    : "Circular reference detected while copying configuration.");
+            try
+            {
+                if (strict)
+                {
+                    foreach (PSMemberInfo member in pso.Members)
+                    {
+                        if (IsUnsupportedCustomMember(member, allowNoteProperty: true))
+                        {
+                            throw new InvalidOperationException(
+                                $"Payload at '{path}' contains unsupported member '{member.Name}' ({member.MemberType}).");
+                        }
+                    }
+                }
+
+                var copy = new PSObject();
+                if (!strict)
+                {
+                    copy.TypeNames.Clear();
+                    foreach (string typeName in pso.TypeNames)
+                    {
+                        if (!string.IsNullOrEmpty(typeName))
+                            copy.TypeNames.Add(typeName);
+                    }
+                }
+                foreach (PSPropertyInfo prop in pso.Properties)
+                {
+                    if (prop.MemberType != PSMemberTypes.NoteProperty) continue;
+                    if (prop is PSNoteProperty note)
+                    {
+                        object clonedValue = strict
+                            ? CopyDetachedPayloadInternal(note.Value, $"{path}.{note.Name}", depth + 1, maxDepth, wireSafe, visiting)
+                            : CopyConfigurationInternal(note.Value, visiting);
+                        copy.Properties.Add(new PSNoteProperty(note.Name, clonedValue));
+                    }
+                }
+                return copy;
+            }
+            finally
+            {
+                visiting.Remove(pso);
+            }
+        }
+
+        private static List<PSNoteProperty> GetInstanceNoteProperties(PSObject pso)
+        {
+            List<PSNoteProperty> notes = null;
+            foreach (PSMemberInfo member in pso.Members)
+            {
+                if (!member.IsInstance) continue;
+                if (member is PSNoteProperty note)
+                {
+                    if (notes == null) notes = new List<PSNoteProperty>();
+                    notes.Add(note);
+                }
+            }
+            return notes;
+        }
+
+        private static object CopyConfigurationInternal(object value, HashSet<object> visiting)
+        {
+            if (value == null) return null;
+
+            if (value is PSObject pso)
+            {
+                if (pso.BaseObject is PSCustomObject)
+                    return ClonePSCustomObject(pso, visiting, strict: false, path: "$", depth: 0, maxDepth: int.MaxValue, wireSafe: false);
+
+                List<PSNoteProperty> notes = GetInstanceNoteProperties(pso);
+                object copiedBase = CopyConfigurationInternal(pso.BaseObject, visiting);
+                if (notes == null || notes.Count == 0)
+                    return copiedBase;
+
+                if (!visiting.Add(pso))
+                    throw new InvalidOperationException("Circular reference detected while copying configuration.");
+                try
+                {
+                    object detachedBase = copiedBase;
+                    if (detachedBase is ValueType)
+                    {
+                        // Force a distinct heap box so PowerShell's ConditionalWeakTable for ETS instance
+                        // members cannot alias the original boxed scalar (even for immutable primitives).
+                        Array boxArr = Array.CreateInstance(detachedBase.GetType(), 1);
+                        boxArr.SetValue(detachedBase, 0);
+                        detachedBase = boxArr.GetValue(0);
+                    }
+                    else if (detachedBase is string s)
+                    {
+                        detachedBase = new string(s.ToCharArray());
+                    }
+                    var wrapped = detachedBase != null ? new PSObject(detachedBase) : new PSObject();
+                    for (int i = 0; i < notes.Count; i++)
+                    {
+                        PSNoteProperty note = notes[i];
+                        wrapped.Properties.Add(new PSNoteProperty(note.Name, CopyConfigurationInternal(note.Value, visiting)));
+                    }
+                    return wrapped;
+                }
+                finally
+                {
+                    visiting.Remove(pso);
+                }
+            }
+
+            if (value is IDictionary dict)
+            {
+                if (!visiting.Add(dict))
+                    throw new InvalidOperationException("Circular reference detected while copying configuration.");
+                try
+                {
+                    var copy = new OrderedDictionary(dict.Count, StringComparer.OrdinalIgnoreCase);
+                    IDictionaryEnumerator en = dict.GetEnumerator();
+                    while (en.MoveNext())
+                        copy[en.Key] = CopyConfigurationInternal(en.Value, visiting);
+                    return copy;
+                }
+                finally
+                {
+                    visiting.Remove(dict);
+                }
+            }
+
+            if (value is IList list)
+            {
+                if (!visiting.Add(list))
+                    throw new InvalidOperationException("Circular reference detected while copying configuration.");
+                try
+                {
+                    var copy = new object[list.Count];
+                    for (int i = 0; i < list.Count; i++)
+                        copy[i] = CopyConfigurationInternal(list[i], visiting);
+                    return copy;
+                }
+                finally
+                {
+                    visiting.Remove(list);
+                }
+            }
+
+            return value;
+        }
+
+        /// <summary>Deep-copies dictionaries, lists, and PSCustomObject note-property graphs into detached copies.</summary>
         public static object CopyConfiguration(object value)
         {
-            object raw = Unwrap(value);
-            if (raw == null) return null;
+            return CopyConfigurationInternal(value, new HashSet<object>(ReferenceEqualityComparer.Instance));
+        }
+
+        /// <summary>PSObject-preserving overload so PowerShell does not unwrap decorated top-level wrappers before cloning.</summary>
+        public static object CopyConfigurationPreservingWrapper(PSObject value)
+        {
+            return CopyConfigurationInternal(value, new HashSet<object>(ReferenceEqualityComparer.Instance));
+        }
+
+        private static object CopyDetachedPayloadInternal(object value, string path, int depth, int maxDepth, bool wireSafe, HashSet<object> visiting)
+        {
+            if (depth > maxDepth)
+                throw new InvalidOperationException($"Payload at '{path}' exceeds maximum nesting depth of {maxDepth}.");
+            if (value == null) return null;
+
+            object raw = value;
+            if (value is PSObject pso)
+            {
+                if (pso.BaseObject is PSCustomObject)
+                    return ClonePSCustomObject(pso, visiting, strict: true, path: path, depth: depth, maxDepth: maxDepth, wireSafe: wireSafe);
+
+                // Inspect custom instance members BEFORE unwrapping; decorated wrappers on scalars/collections
+                // are not safely preserved across CLIXML or plain-data boundaries.
+                foreach (PSMemberInfo member in pso.Members)
+                {
+                    if (IsUnsupportedCustomMember(member, allowNoteProperty: false))
+                    {
+                        throw new InvalidOperationException(
+                            $"Payload at '{path}' has unsupported decorated member '{member.Name}' ({member.MemberType}) on type '{pso.BaseObject?.GetType().FullName ?? "null"}'.");
+                    }
+                }
+                raw = pso.BaseObject;
+                if (raw == null) return null;
+            }
+
+            if (IsWireSafeScalar(raw, wireSafe))
+                return raw;
+
             if (raw is IDictionary dict)
             {
-                var copy = new OrderedDictionary(dict.Count, StringComparer.OrdinalIgnoreCase);
-                IDictionaryEnumerator en = dict.GetEnumerator();
-                while (en.MoveNext())
-                    copy[en.Key] = CopyConfiguration(en.Value);
-                return copy;
+                if (!visiting.Add(dict))
+                    throw new InvalidOperationException($"Circular reference detected in payload at '{path}'.");
+                try
+                {
+                    var copy = new OrderedDictionary(dict.Count, StringComparer.OrdinalIgnoreCase);
+                    IDictionaryEnumerator en = dict.GetEnumerator();
+                    while (en.MoveNext())
+                    {
+                        if (en.Key == null)
+                            throw new InvalidOperationException($"Payload dictionary at '{path}' contains a null key.");
+                        object keyObj = Unwrap(en.Key);
+                        if (!(keyObj is string) && !IsWireSafeScalar(keyObj, wireSafe))
+                        {
+                            throw new InvalidOperationException(
+                                $"Payload dictionary at '{path}' has unsupported key type '{keyObj?.GetType().FullName ?? "null"}'.");
+                        }
+                        if (copy.Contains(keyObj))
+                        {
+                            throw new InvalidOperationException(
+                                $"Payload dictionary at '{path}' contains keys that collide case-insensitively on '{keyObj}'.");
+                        }
+                        string keyText = Convert.ToString(keyObj, CultureInfo.InvariantCulture) ?? string.Empty;
+                        copy.Add(keyObj, CopyDetachedPayloadInternal(en.Value, $"{path}.{keyText}", depth + 1, maxDepth, wireSafe, visiting));
+                    }
+                    return copy;
+                }
+                finally
+                {
+                    visiting.Remove(dict);
+                }
             }
+
+            if (raw is Array arr)
+            {
+                if (arr.Rank != 1)
+                {
+                    throw new InvalidOperationException(
+                        $"Payload at '{path}' uses unsupported multi-dimensional array type '{arr.GetType().FullName}'.");
+                }
+                if (!visiting.Add(arr))
+                    throw new InvalidOperationException($"Circular reference detected in payload at '{path}'.");
+                try
+                {
+                    var copy = new object[arr.Length];
+                    for (int i = 0; i < arr.Length; i++)
+                        copy[i] = CopyDetachedPayloadInternal(arr.GetValue(i), $"{path}[{i}]", depth + 1, maxDepth, wireSafe, visiting);
+                    return copy;
+                }
+                finally
+                {
+                    visiting.Remove(arr);
+                }
+            }
+
             if (raw is IList list)
             {
-                var copy = new object[list.Count];
-                for (int i = 0; i < list.Count; i++)
-                    copy[i] = CopyConfiguration(list[i]);
-                return copy;
+                if (!visiting.Add(list))
+                    throw new InvalidOperationException($"Circular reference detected in payload at '{path}'.");
+                try
+                {
+                    var copy = new object[list.Count];
+                    for (int i = 0; i < list.Count; i++)
+                        copy[i] = CopyDetachedPayloadInternal(list[i], $"{path}[{i}]", depth + 1, maxDepth, wireSafe, visiting);
+                    return copy;
+                }
+                finally
+                {
+                    visiting.Remove(list);
+                }
             }
-            return value;
+
+            throw new InvalidOperationException(
+                $"Payload at '{path}' has unsupported type '{raw.GetType().FullName}'. Only detached dictionaries, lists, PSCustomObject note-property graphs, and wire-safe scalars are supported.");
+        }
+
+        /// <summary>
+        /// Strictly validates and deep-copies a bounded, wire-safe payload graph for dynamic tasks
+        /// and cross-process task data exports without invoking script or property getters.
+        /// </summary>
+        public static object CopyDetachedPayload(object value, string rootPath = "$", int maxDepth = 32, bool wireSafe = true)
+        {
+            string effectiveRoot = string.IsNullOrWhiteSpace(rootPath) ? "$" : rootPath;
+            int effectiveMaxDepth = maxDepth > 0 ? maxDepth : 32;
+            return CopyDetachedPayloadInternal(value, effectiveRoot, 0, effectiveMaxDepth, wireSafe, new HashSet<object>(ReferenceEqualityComparer.Instance));
+        }
+
+        /// <summary>PSObject-preserving overload so PowerShell does not unwrap decorated top-level wrappers before validation.</summary>
+        public static object CopyDetachedPayloadPreservingWrapper(PSObject value, string rootPath = "$", int maxDepth = 32, bool wireSafe = true)
+        {
+            string effectiveRoot = string.IsNullOrWhiteSpace(rootPath) ? "$" : rootPath;
+            int effectiveMaxDepth = maxDepth > 0 ? maxDepth : 32;
+            return CopyDetachedPayloadInternal(value, effectiveRoot, 0, effectiveMaxDepth, wireSafe, new HashSet<object>(ReferenceEqualityComparer.Instance));
         }
 
         /// <summary>
@@ -655,6 +961,7 @@ namespace Dumplings.Core
                             }
                         }
                         if (hasDirectory) origins[childPointer] = directory;
+                        else origins.Remove(childPointer);
                     }
                 }
             }

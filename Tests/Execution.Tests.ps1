@@ -14,6 +14,114 @@ Describe 'Detached task configuration' {
     $Copy['Keys'][0] = 'changed'
     $Options['Keys'][0] | Should -BeExactly 'version'
   }
+
+  It 'deep-copies PSCustomObject note graphs and decorated wrappers (including boxed scalars) without aliasing' {
+    $Nested = [pscustomobject]@{ PSTypeName = 'Demo.Nested'; Version = 'original'; Items = @('a') }
+    $Decorated = 'tag-val' | Add-Member -NotePropertyName Meta -NotePropertyValue ([ordered]@{ K = 1 }) -PassThru
+    $DecoratedInt = (424242) | Add-Member -NotePropertyName Meta -NotePropertyValue ([ordered]@{ N = 10 }) -PassThru
+    $RootObj = [pscustomobject]@{
+      PSTypeName   = 'Demo.Root'
+      Nested       = $Nested
+      Decorated    = $Decorated
+      DecoratedInt = $DecoratedInt
+    }
+
+    $Copy = Copy-DumplingsTaskConfiguration $RootObj
+    [object]::ReferenceEquals($RootObj, $Copy) | Should -BeFalse
+    [object]::ReferenceEquals($RootObj.Nested, $Copy.Nested) | Should -BeFalse
+    $Copy.PSObject.TypeNames[0] | Should -BeExactly 'Demo.Root'
+    $Copy.Nested.PSObject.TypeNames[0] | Should -BeExactly 'Demo.Nested'
+
+    $Nested.Version = 'mutated'
+    $Nested.Items[0] = 'z'
+    $Decorated.Meta.K = 99
+    $DecoratedInt.Meta.N = 999
+
+    $Copy.Nested.Version | Should -BeExactly 'original'
+    $Copy.Nested.Items[0] | Should -BeExactly 'a'
+    $Copy.Decorated.Meta.K | Should -Be 1
+    $Copy.DecoratedInt.Meta.N | Should -Be 10
+  }
+
+  It 'validates detached payloads strictly without invoking script getters and permits acyclic shared references' {
+    $Shared = [pscustomobject]@{ Label = 'shared' }
+    $Acyclic = [ordered]@{
+      Left      = $Shared
+      Right     = $Shared
+      Empty     = @()
+      Singleton = @('only')
+    }
+    $Copy = Copy-DumplingsDetachedPayload -Value $Acyclic -RootPath 'Data'
+    $Copy.Left.Label = 'changed-left'
+    $Copy.Right.Label | Should -BeExactly 'shared'
+    Should -ActualValue $Copy.Empty -BeOfType ([object[]])
+    $Copy.Empty.Count | Should -Be 0
+    Should -ActualValue $Copy.Singleton -BeOfType ([object[]])
+    $Copy.Singleton.Count | Should -Be 1
+
+    # Cycles rejected
+    $Cyclic = [ordered]@{}
+    $Cyclic['Self'] = $Cyclic
+    { Copy-DumplingsDetachedPayload -Value $Cyclic -RootPath 'Data' } | Should -Throw '*Circular reference*Data.Self*'
+
+    # Depth limit enforced
+    $Deep = [ordered]@{ L1 = [ordered]@{ L2 = [ordered]@{ L3 = 'x' } } }
+    { Copy-DumplingsDetachedPayload -Value $Deep -RootPath 'Data' -MaxDepth 2 } | Should -Throw '*Data.L1.L2.L3*maximum nesting depth*'
+
+    # Case-sensitive key collision rejected
+    $CaseMap = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
+    $CaseMap['key'] = 1
+    $CaseMap['KEY'] = 2
+    { Copy-DumplingsDetachedPayload -Value $CaseMap -RootPath 'Data' } | Should -Throw '*collide case-insensitively*'
+
+    # Decorated wrapper rejected
+    $Decorated = 'scalar' | Add-Member -NotePropertyName Tag -NotePropertyValue 1 -PassThru
+    { Copy-DumplingsDetachedPayload -Value $Decorated -RootPath 'Data' } | Should -Throw '*unsupported decorated member*Tag*'
+
+    # ScriptProperty & AliasProperty rejected WITHOUT invoking getter
+    $Script:GetterRan = $false
+    $WithScript = [pscustomobject]@{ Ok = 1 }
+    $WithScript | Add-Member -MemberType ScriptProperty -Name Secret -Value { $Script:GetterRan = $true; 'boom' }
+    { Copy-DumplingsDetachedPayload -Value $WithScript -RootPath 'Data' } | Should -Throw '*unsupported member*Secret*ScriptProperty*'
+    $Script:GetterRan | Should -BeFalse
+
+    $WithAlias = [pscustomobject]@{ Ok = 1 }
+    $WithAlias | Add-Member -MemberType AliasProperty -Name OkAlias -Value 'Ok'
+    { Copy-DumplingsDetachedPayload -Value $WithAlias -RootPath 'Data' } | Should -Throw '*unsupported member*OkAlias*AliasProperty*'
+
+    # Custom PSTypeName is stripped on strict wire-safe clones so ETS type-data script getters cannot run on CLIXML
+    $TypedObj = [pscustomobject]@{ PSTypeName = 'Demo.CustomEtsType'; Field = 'ok' }
+    $StrictObj = Copy-DumplingsDetachedPayload -Value $TypedObj -RootPath 'Data'
+    $StrictObj.Field | Should -BeExactly 'ok'
+    $StrictObj.PSObject.TypeNames | Should -Not -Contain 'Demo.CustomEtsType'
+
+    # Unsupported collections & wire-unsafe scalars rejected with field path & type
+    $HashSet = [Collections.Generic.HashSet[string]]@('a')
+    { Copy-DumplingsDetachedPayload -Value @{ Bag = $HashSet } -RootPath 'Data' } | Should -Throw '*Data.Bag*HashSet*'
+    $Queue = [Collections.Generic.Queue[string]]::new()
+    { Copy-DumplingsDetachedPayload -Value @{ Q = $Queue } -RootPath 'Data' } | Should -Throw '*Data.Q*Queue*'
+    { Copy-DumplingsDetachedPayload -Value @{ Ts = [DateTimeOffset]::UtcNow } -RootPath 'Data' } | Should -Throw '*Data.Ts*DateTimeOffset*'
+    { Copy-DumplingsDetachedPayload -Value @{ Fn = { 1 } } -RootPath 'Data' } | Should -Throw '*Data.Fn*ScriptBlock*'
+  }
+
+  It 'rejects invalid dynamic payloads in Add-DumplingsTask before invoking TaskSpawner' {
+    $SpawnerCalls = [Collections.Generic.List[object]]::new()
+    $PrevSession = Get-Variable -Name DumplingsSessionStorage -Scope Global -ValueOnly -ErrorAction Ignore
+    $Global:DumplingsSessionStorage = [ordered]@{
+      TaskSpawner = { param($d) $SpawnerCalls.Add($d) }.GetNewClosure()
+    }
+    try {
+      $Bad = [pscustomobject]@{ Name = 'bad' }
+      $Script:AddTaskGetterRan = $false
+      $Bad | Add-Member -MemberType ScriptProperty -Name Evil -Value { $Script:AddTaskGetterRan = $true; 1 }
+      { Add-DumplingsTask -Name 'BadChild' -Type 'Demo' -Data $Bad -ScriptBlock { param($Context) } } | Should -Throw '*unsupported member*Evil*'
+      $SpawnerCalls.Count | Should -Be 0
+      $Script:AddTaskGetterRan | Should -BeFalse
+    } finally {
+      if ($null -ne $PrevSession) { $Global:DumplingsSessionStorage = $PrevSession }
+      else { Remove-Variable -Name DumplingsSessionStorage -Scope Global -ErrorAction Ignore }
+    }
+  }
 }
 
 Describe 'Dependency-ready task scheduling' {

@@ -123,4 +123,218 @@ Describe 'Dynamic in-memory tasks via Add-DumplingsTask' {
       Pop-Location
     }
   }
+
+  It 'detaches PSCustomObject Data, Config, and State after enqueue in <Mode> (ThrottleLimit=<Workers>)' -ForEach @(
+    @{ Mode = 'ThreadJob'; Workers = 1 }
+    @{ Mode = 'ThreadJob'; Workers = 2 }
+    @{ Mode = 'Process'; Workers = 2 }
+  ) {
+    $Root = (New-Item -ItemType Directory -Path (Join-Path $TestDrive "dyn-detach-$Mode-$Workers") -Force).FullName
+    $Preset = New-DynamicTaskWorkspace -Root $Root
+    Set-Content -LiteralPath (Join-Path $Root 'Tasks/Parent/Script.ps1') @'
+param($Context)
+$Payload = [pscustomobject]@{ Version = 'original'; Nested = [pscustomobject]@{ Tag = 'v1' } }
+$Cfg = [ordered]@{ Role = 'initial-role' }
+$InitState = [ordered]@{ Seed = 'initial-seed' }
+$PriorState = [ordered]@{ Prev = 'initial-prev' }
+Add-DumplingsTask -Name 'Parent#Mutated' -Type 'DynTask' -Config $Cfg -Data $Payload -InitialState $InitState -LastState $PriorState -DependsOn @($Context.Name) -ScriptBlock {
+  param($Context)
+  $Context.CurrentState['Observed'] = "$($Context.Data.Version)|$($Context.Data.Nested.Tag)|$($Context.Config.Role)|$($Context.CurrentState.Seed)|$($Context.LastState.Prev)"
+}
+$Payload.Version = 'mutated-after-enqueue'
+$Payload.Nested.Tag = 'mutated-nested'
+$Cfg['Role'] = 'mutated-role'
+$InitState['Seed'] = 'mutated-seed'
+$PriorState['Prev'] = 'mutated-prev'
+$Context.CurrentState['Observed'] = 'parent-done'
+'@
+    Push-Location -LiteralPath $Root
+    try {
+      $Snapshots = @(Start-DumplingsHost -PresetPath $Preset -PassThru -FallbackEntrypoint {
+          param($HostContext, $ArgsMap)
+          TaskLoop\Invoke-DumplingsTaskLoop -HostContext $HostContext -Path (Join-Path $HostContext.RootPath 'Tasks') -ThrottleLimit $Workers -WorkerIsolation $Mode -PassThru
+        })
+      $Child = $Snapshots | Where-Object Name -EQ 'Parent#Mutated'
+      $Child.InvocationSucceeded | Should -BeTrue
+      $Child.CurrentState.Observed | Should -BeExactly 'original|v1|initial-role|initial-seed|initial-prev'
+    } finally {
+      Pop-Location
+    }
+  }
+
+  It 'resolves root TaskPreset defaults, bindings, origins, and lazy owners for dynamic tasks in <Mode> (ThrottleLimit=<Workers>)' -ForEach @(
+    @{ Mode = 'ThreadJob'; Workers = 1 }
+    @{ Mode = 'ThreadJob'; Workers = 2 }
+    @{ Mode = 'Process'; Workers = 2 }
+  ) {
+    $Root = (New-Item -ItemType Directory -Path (Join-Path $TestDrive "dyn-preset-$Mode-$Workers") -Force).FullName
+    $Store = Join-Path $Root 'Store'
+
+    # Delivery service plugin
+    $PubDir = (New-Item -ItemType Directory -Path (Join-Path $Store 'Svc.Delivery') -Force).FullName
+    Set-Content -LiteralPath (Join-Path $PubDir 'README.md') '# Svc.Delivery'
+    Set-Content -LiteralPath (Join-Path $PubDir 'LICENSE') 'Apache-2.0'
+    Set-Content -LiteralPath (Join-Path $PubDir 'Plugin.psd1') @'
+@{
+  Id = 'Svc.Delivery'; Version = '0.1.0'; Description = 'Fake delivery service'
+  License = 'Apache-2.0'; PowerShellVersion = '7.4'; Dependencies = @(); Modules = @(); Runtime = 'Runtime.ps1'
+}
+'@
+    Set-Content -LiteralPath (Join-Path $PubDir 'Runtime.ps1') @'
+@{
+  Provides = @('delivery.publish')
+  Apply = {
+    param($Context, $Config)
+    $Label = if ($Config.Contains('Label')) { $Config['Label'] } else { $Context.Id }
+    $Context.Provide('delivery.publish', [pscustomobject]@{ Id = $Context.Id; Label = $Label })
+  }
+}
+'@
+
+    # Lazy task-provider plugin declaring TaskType + Defaults + Requires
+    $TaskDir = (New-Item -ItemType Directory -Path (Join-Path $Store 'Task.ScopedDyn') -Force).FullName
+    Set-Content -LiteralPath (Join-Path $TaskDir 'README.md') '# Task.ScopedDyn'
+    Set-Content -LiteralPath (Join-Path $TaskDir 'LICENSE') 'Apache-2.0'
+    Set-Content -LiteralPath (Join-Path $TaskDir 'Plugin.psd1') @'
+@{
+  Id = 'Task.ScopedDyn'; Version = '0.1.0'; Description = 'Scoped dynamic task provider'
+  License = 'Apache-2.0'; PowerShellVersion = '7.4'; Dependencies = @(); Modules = @(); Activation = 'Lazy'
+  TaskType = 'ScopedDyn'; Defaults = 'Defaults.psd1'; Runtime = 'Runtime.ps1'; Initialize = 'Initialize.ps1'
+}
+'@
+    Set-Content -LiteralPath (Join-Path $TaskDir 'Defaults.psd1') @'
+@{
+  Nested   = @{ FromDefault = 'def-nested'; Overridden = 'root-val' }
+  EmptyArr = @()
+  Nullable = 'default-non-null'
+}
+'@
+    Set-Content -LiteralPath (Join-Path $TaskDir 'Runtime.ps1') @'
+@{
+  Requires = @{
+    publish = @{ Capability = 'delivery.publish'; Multiple = $true; Optional = $true }
+  }
+}
+'@
+    Set-Content -LiteralPath (Join-Path $TaskDir 'Initialize.ps1') @'
+Register-DumplingsTaskProvider -Name ScopedDyn -Create {
+  param($Properties)
+  $HasText = $Properties.ContainsKey('ScriptText') -and -not [string]::IsNullOrWhiteSpace([string]$Properties['ScriptText'])
+  $ScriptPath = if (-not $HasText -and $Properties['Path']) { Join-Path $Properties['Path'] 'Script.ps1' } else { $null }
+  [pscustomobject]@{
+    Name                = $Properties['Name']
+    Path                = $Properties['Path']
+    ScriptPath          = $ScriptPath
+    ScriptText          = if ($HasText) { [string]$Properties['ScriptText'] } else { $null }
+    IsDynamic           = [bool]($Properties.ContainsKey('IsDynamic') -and $Properties['IsDynamic'])
+    ParentTask          = if ($Properties.ContainsKey('ParentTask')) { $Properties['ParentTask'] } else { $null }
+    Config              = $Properties['Config']
+    Services            = if ($Properties.ContainsKey('Services')) { $Properties['Services'] } else { $null }
+    TaskPreset          = if ($Properties.ContainsKey('TaskPreset')) { $Properties['TaskPreset'] } else { $null }
+    CurrentState        = [ordered]@{}
+    InvocationSucceeded = $false
+    InvocationSkipped   = $false
+  }
+}
+'@
+
+    # Task-local-only provider (NOT in root Preset.yaml)
+    $LocalOnlyDir = (New-Item -ItemType Directory -Path (Join-Path $Store 'Task.LocalOnly') -Force).FullName
+    Set-Content -LiteralPath (Join-Path $LocalOnlyDir 'README.md') '# Task.LocalOnly'
+    Set-Content -LiteralPath (Join-Path $LocalOnlyDir 'LICENSE') 'Apache-2.0'
+    Set-Content -LiteralPath (Join-Path $LocalOnlyDir 'Plugin.psd1') @'
+@{
+  Id = 'Task.LocalOnly'; Version = '0.1.0'; Description = 'Task-local-only provider'
+  License = 'Apache-2.0'; PowerShellVersion = '7.4'; Dependencies = @(); Modules = @()
+  TaskType = 'LocalOnlyTask'; Initialize = 'Initialize.ps1'
+}
+'@
+    Set-Content -LiteralPath (Join-Path $LocalOnlyDir 'Initialize.ps1') @'
+Register-DumplingsTaskProvider -Name LocalOnlyTask -Create {
+  param($Properties)
+  [pscustomobject]@{ Name = $Properties.Name; Path = $Properties.Path; Config = $Properties.Config; ScriptText = $Properties.ScriptText; InvocationSucceeded = $false; InvocationSkipped = $false; CurrentState = [ordered]@{} }
+}
+'@
+
+    # Parent disk task overrides root publish with a parent-local service shadow
+    $ParentDir = (New-Item -ItemType Directory -Path (Join-Path $Root 'Tasks/Parent') -Force).FullName
+    Set-Content -LiteralPath (Join-Path $ParentDir 'Config.yaml') @'
+- id: parentShadow
+  name: Svc.Delivery
+  config:
+    Label: parent-shadow
+- id: scoped
+  bind:
+    publish: [parentShadow]
+'@
+    Set-Content -LiteralPath (Join-Path $ParentDir 'Script.ps1') @'
+param($Context)
+$Context.CurrentState['ParentPubCount'] = @($Context.Services['publish']).Count
+$Context.CurrentState['ParentPubLabel'] = @($Context.Services['publish'])[0].Label
+Add-DumplingsTask -Name 'Parent#Child' -Type 'ScopedDyn' -Config ([ordered]@{
+  Nested   = [ordered]@{ Overridden = 'child-val' }
+  Nullable = $null
+}) -DependsOn @($Context.Name) -ScriptBlock {
+  param($Context)
+  $HasPublish = $null -ne $Context.Services -and ($Context.Services.Keys -ccontains 'publish')
+  $PubCount = if ($HasPublish) { @($Context.Services['publish']).Count } else { -1 }
+  $HasOverriddenOrigin = $null -ne $Context.TaskPreset -and $Context.TaskPreset.ConfigOrigins.Contains('/Nested/Overridden')
+  $Context.CurrentState['HasPublish'] = $HasPublish
+  $Context.CurrentState['PubCount'] = $PubCount
+  $Context.CurrentState['FromDefault'] = $Context.Config.Nested.FromDefault
+  $Context.CurrentState['Overridden'] = $Context.Config.Nested.Overridden
+  $Context.CurrentState['EmptyCount'] = @($Context.Config.EmptyArr).Count
+  $Context.CurrentState['NullableIsNull'] = ($null -eq $Context.Config['Nullable'])
+  $Context.CurrentState['HasOverriddenOrigin'] = $HasOverriddenOrigin
+}
+Add-DumplingsTask -Name 'Parent#BadLocalOnly' -Type 'LocalOnlyTask' -ScriptBlock {
+  param($Context)
+  $Context.CurrentState['ShouldNotRun'] = $true
+}
+'@
+
+    # Root preset disables publication explicitly with publish: [] and sets root Nested.Overridden
+    $Preset = Join-Path $Root 'Preset.yaml'
+    Set-Content -LiteralPath $Preset @'
+- { id: store, name: 'core:plugin-store', config: { path: Store } }
+- { id: rootPub, name: Svc.Delivery, config: { Label: root-service } }
+- id: scoped
+  name: Task.ScopedDyn
+  config:
+    Nested:
+      Overridden: from-root-preset
+  bind:
+    publish: []
+'@
+
+    Push-Location -LiteralPath $Root
+    try {
+      $Snapshots = @(Start-DumplingsHost -PresetPath $Preset -PassThru -FallbackEntrypoint {
+          param($HostContext, $ArgsMap)
+          TaskLoop\Invoke-DumplingsTaskLoop -HostContext $HostContext -Path (Join-Path $HostContext.RootPath 'Tasks') -ThrottleLimit $Workers -WorkerIsolation $Mode -PassThru
+        })
+      $Parent = $Snapshots | Where-Object Name -EQ 'Parent'
+      $Child = $Snapshots | Where-Object Name -EQ 'Parent#Child'
+      $BadLocal = $Snapshots | Where-Object Name -EQ 'Parent#BadLocalOnly'
+
+      $Parent.InvocationSucceeded | Should -BeTrue
+      $Parent.CurrentState.ParentPubCount | Should -Be 1
+      $Parent.CurrentState.ParentPubLabel | Should -BeExactly 'parent-shadow'
+
+      # Child gets root bind (publish: []), NOT parent's shadow, plus nested defaults, explicit null, empty array, and cleared displaced origin
+      $Child.InvocationSucceeded | Should -BeTrue
+      $Child.CurrentState.HasPublish | Should -BeTrue
+      $Child.CurrentState.PubCount | Should -Be 0
+      $Child.CurrentState.FromDefault | Should -BeExactly 'def-nested'
+      $Child.CurrentState.Overridden | Should -BeExactly 'child-val'
+      $Child.CurrentState.EmptyCount | Should -Be 0
+      $Child.CurrentState.NullableIsNull | Should -BeTrue
+      $Child.CurrentState.HasOverriddenOrigin | Should -BeFalse
+
+      # Task-local-only provider is rejected consistently in every mode
+      if ($null -ne $BadLocal) { $BadLocal.InvocationSucceeded | Should -BeFalse }
+    } finally {
+      Pop-Location
+    }
+  }
 }

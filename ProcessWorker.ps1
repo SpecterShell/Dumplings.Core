@@ -21,7 +21,8 @@ param (
   [Parameter(Mandatory)][string]$TaskName,
   [int]$WorkerId = 0,
   [Parameter(Mandatory)][string]$ResultPath,
-  [string]$DynamicTaskPath
+  [string]$DynamicTaskPath,
+  [string]$DependencyExportsPath
 )
 
 Set-StrictMode -Version 3
@@ -54,18 +55,34 @@ $TaskRuntime = $null
 $TaskProvidersInitialized = $false
 $WorkerHookContext = $null
 $HookPlan = $null
+$HasLazyCommandHook = $false
+$PreviousCommandNotFoundAction = $null
+$SpawnedTasks = [Collections.Generic.List[object]]::new()
+$TaskExports = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::OrdinalIgnoreCase)
+$CoordinatorRpcBound = $false
 
 try {
-  foreach ($Library in 'AssemblyCache', 'Synchronization', 'ModuleHooks', 'Execution', 'Logging', 'Framework', 'PluginStore', 'TaskDependency') {
+  foreach ($Library in 'AssemblyCache', 'Synchronization', 'ModuleHooks', 'Execution', 'Logging', 'Framework', 'PluginStore', 'TaskDependency', 'CoordinatorRpc') {
     Import-Module (Join-Path $Init.CorePath 'Libraries' "$Library.psm1") -Global -ErrorAction Stop
   }
   Import-Module (Join-Path $Init.CorePath 'Libraries' 'TaskProviders.psm1') -Scope Local -ErrorAction Stop
+
+  if ($Init.Contains('IpcPipeName') -and -not [string]::IsNullOrWhiteSpace([string]$Init.IpcPipeName) -and
+    $Init.Contains('IpcAuthToken') -and -not [string]::IsNullOrWhiteSpace([string]$Init.IpcAuthToken)) {
+    CoordinatorRpc\Set-DumplingsCoordinatorRpcClient -PipeName ([string]$Init.IpcPipeName) -AuthToken ([string]$Init.IpcAuthToken)
+    $CoordinatorRpcBound = $true
+  }
 
   $PluginPlan = PluginStore\Get-DumplingsPluginLoadPlan -Path $Init.PresetPath -PatchPath @($Init.PatchPaths)
   $IsDynamicRecord = $false
   if (-not [string]::IsNullOrWhiteSpace($DynamicTaskPath)) {
     $Record = Import-Clixml -LiteralPath $DynamicTaskPath -ErrorAction Stop
     $IsDynamicRecord = [bool]($Record.PSObject.Properties['IsDynamic'] -and $Record.IsDynamic)
+    if ($IsDynamicRecord) {
+      $ResolvedDynamic = PluginStore\Resolve-DumplingsTaskConfiguration -Document $Record.Config -Plan $PluginPlan -SourceLabel "dynamic task '$TaskName'" -RootOnly
+      $Record.Config = $ResolvedDynamic.Config
+      $Record.TaskPreset = $ResolvedDynamic.TaskPreset
+    }
   } else {
     $SinglePlan = Resolve-DumplingsTaskDependency -TaskDirectory $Init.TaskDirectory -TaskName @($TaskName) -PluginPlan $PluginPlan
     $Record = $SinglePlan.Tasks[$TaskName]
@@ -103,8 +120,6 @@ try {
   $TaskProvidersInitialized = $true
   $PluginLoad = . (Join-Path $Init.CorePath 'Libraries/Import-DumplingsPluginLoadPlan.ps1') `
     -Plan $PluginPlan -Scope $WorkerScope -ActivationFilter Worker -AllowLazy ([bool]$Init.LazyPluginImport) -PassThru
-  $HasLazyCommandHook = $false
-  $PreviousCommandNotFoundAction = $null
   if ($PluginLoad.Runtime) {
     $WorkerHookContext.PluginRuntime = $PluginLoad.Runtime
     $WorkerHookContext.PluginRegistry = $PluginLoad.Runtime.Registry
@@ -138,6 +153,24 @@ try {
     $HasLazyCommandHook = $true
   }
 
+  $ProviderHookContext = [ordered]@{
+    RootPath   = $Init.RootPath
+    ModulePath = $Init.ModulePath
+    Preference = $Init.Preference
+    Storage    = $Global:DumplingsStorage
+    CachePath  = $Init.CachePath
+    OutputPath = $Init.OutputPath
+    IsParallel = [bool]$Init.IsParallel
+    Registry   = $Registry
+    Scope      = $ProcessScope
+    Items      = [ordered]@{}
+    HookName   = $null
+    HookPath   = $null
+  }
+  if ($WorkerHookContext.PluginRuntime) {
+    PluginRuntime\Invoke-DumplingsPluginHook -Runtime $WorkerHookContext.PluginRuntime -Name 'providers:register' -Context $ProviderHookContext
+  }
+
   $Registry.Seal()
 
   if ($WorkerHookContext.PluginRuntime) {
@@ -148,7 +181,6 @@ try {
   $TaskHookPlan = if ($Record.PSObject.Properties['TaskPreset'] -and $Record.TaskPreset -and $Record.TaskPreset.HookPlan) { $Record.TaskPreset.HookPlan } else { $HookPlan }
   $TaskType = $Record.Config.Type
   $TaskErrors = [Collections.Generic.List[string]]::new()
-  $SpawnedTasks = [Collections.Generic.List[object]]::new()
   $TaskScope = $WorkerScope.CreateChild($TaskName)
   $TaskHookContext = [ordered]@{
     RootPath        = $Init.RootPath
@@ -178,6 +210,21 @@ try {
   $LegacyTask = $false
   try {
     $Global:DumplingsSessionStorage.TaskScope = $TaskScope
+    $Global:DumplingsSessionStorage.TaskExports = $TaskExports
+    $DepExportsMap = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
+    if (-not [string]::IsNullOrWhiteSpace($DependencyExportsPath)) {
+      if (-not [IO.File]::Exists($DependencyExportsPath)) {
+        throw "Dependency exports file '$DependencyExportsPath' for task '$TaskName' does not exist."
+      }
+      $LoadedDeps = Import-Clixml -LiteralPath $DependencyExportsPath -ErrorAction Stop
+      if ($LoadedDeps -isnot [Collections.IDictionary]) {
+        throw "Dependency exports file '$DependencyExportsPath' for task '$TaskName' did not deserialize to a dictionary."
+      }
+      foreach ($DepEntry in $LoadedDeps.GetEnumerator()) {
+        $DepExportsMap[[string]$DepEntry.Key] = $DepEntry.Value
+      }
+    }
+    $Global:DumplingsSessionStorage.TaskDependencyExports = $DepExportsMap
     $Global:DumplingsSessionStorage.TaskSpawner = {
       param([Collections.IDictionary]$Descriptor)
       $SpawnedTasks.Add($Descriptor)
@@ -192,6 +239,10 @@ try {
       if ($null -ne $Record.LastState) { $Properties.LastState = Copy-DumplingsTaskConfiguration $Record.LastState }
     }
     if ($Record.PSObject.Properties['TaskPreset'] -and $Record.TaskPreset) {
+      $EntrySpec = $Record.TaskPreset.Instances[$Record.TaskPreset.EntryId]
+      if ($EntrySpec -and $PluginLoad -and $PluginLoad.LoadPlugin) {
+        $null = & $PluginLoad.LoadPlugin $EntrySpec.Owner
+      }
       $TaskRuntime = TaskProviders\Start-DumplingsTaskPluginScope -TaskPreset $Record.TaskPreset -PluginLoad $PluginLoad -Scope $TaskScope
       $TaskHookContext.TaskRuntime = $TaskRuntime
       $Properties.Services = $TaskRuntime.GetServices($Record.TaskPreset.EntryId)
@@ -254,6 +305,8 @@ try {
   } finally {
     $Global:DumplingsSessionStorage.Remove('TaskSpawner')
     $Global:DumplingsSessionStorage.Remove('TaskScope')
+    $Global:DumplingsSessionStorage.Remove('TaskExports')
+    $Global:DumplingsSessionStorage.Remove('TaskDependencyExports')
     try {
       try { if ($TaskRuntime) { $TaskRuntime.Dispose() } }
       finally { $TaskScope.Dispose() }
@@ -304,6 +357,7 @@ try {
     }
   } catch { $null = $_ }
   if ($HasLazyCommandHook) { $ExecutionContext.InvokeCommand.CommandNotFoundAction = $PreviousCommandNotFoundAction }
+  if ($CoordinatorRpcBound) { try { CoordinatorRpc\Clear-DumplingsCoordinatorRpcClient } catch { $null = $_ } }
   try { if ($PluginLoad -and $PluginLoad.Runtime) { $PluginLoad.Runtime.Dispose() } } catch { $null = $_ }
   if ($TaskProvidersInitialized) { TaskProviders\Clear-DumplingsTaskProviders }
   try { if ($WorkerScope) { $WorkerScope.Dispose() } } catch { $null = $_ }
@@ -314,7 +368,8 @@ try {
     Outcome      = $Outcome
     Snapshot     = $Snapshot
     Error        = $ErrorMessage
-    SpawnedTasks = if ($null -ne $SpawnedTasks) { @($SpawnedTasks) } else { @() }
+    SpawnedTasks = $SpawnedTasks.ToArray()
+    TaskExports  = if ($Outcome -eq 'Succeeded' -and $null -ne $TaskExports -and $TaskExports.get_Count() -gt 0) { $TaskExports } else { $null }
   }
-  Export-Clixml -LiteralPath $ResultPath -InputObject $ResultPayload -Depth 10 -Force
+  Export-Clixml -LiteralPath $ResultPath -InputObject $ResultPayload -Depth 16 -Force
 }

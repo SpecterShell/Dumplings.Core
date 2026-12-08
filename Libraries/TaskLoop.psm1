@@ -10,6 +10,23 @@ Import-Module (Join-Path $PSScriptRoot 'Logging.psm1') -ErrorAction Stop
 Import-Module (Join-Path $PSScriptRoot 'Framework.psm1') -ErrorAction Stop
 Import-Module (Join-Path $PSScriptRoot 'PluginStore.psm1') -ErrorAction Stop
 Import-Module (Join-Path $PSScriptRoot 'PluginRuntime.psm1') -ErrorAction Stop
+Import-Module (Join-Path $PSScriptRoot 'CoordinatorRpc.psm1') -Global -ErrorAction Stop
+
+function Test-HasCoordinatorLifecycleHook {
+  param([string]$RuntimePath)
+  if ([string]::IsNullOrWhiteSpace($RuntimePath) -or -not [IO.File]::Exists($RuntimePath)) { return $false }
+  $Pattern = '[''"](?:providers:register|runner:starting|runner:stopping|task-loop:planned|worker:before-forced-stop)[''"]'
+  $Text = [IO.File]::ReadAllText($RuntimePath)
+  if ($Text -cmatch $Pattern) { return $true }
+  $Dir = [IO.Path]::GetDirectoryName($RuntimePath)
+  if (-not [string]::IsNullOrWhiteSpace($Dir) -and [IO.Directory]::Exists($Dir)) {
+    foreach ($Match in [regex]::Matches($Text, '([A-Za-z0-9_.\-/\\]+\.ps1)')) {
+      $Candidate = Join-Path $Dir $Match.Groups[1].Value
+      if ([IO.File]::Exists($Candidate) -and ([IO.File]::ReadAllText($Candidate) -cmatch $Pattern)) { return $true }
+    }
+  }
+  return $false
+}
 
 function Invoke-DumplingsTaskLoop {
   <#
@@ -97,6 +114,9 @@ function Invoke-DumplingsTaskLoop {
   $CoordinatorPreloadedPaths = $null
   $Jobs = [Collections.Generic.List[object]]::new()
   $ActiveProcesses = [Collections.Generic.List[hashtable]]::new()
+  $CoordinatorRpcBroker = $null
+  $HadProcessTimeout = $false
+  $TaskExports = [Collections.Concurrent.ConcurrentDictionary[string, object]]::new([StringComparer]::Ordinal)
   $Failure = $null
 
   try {
@@ -126,8 +146,7 @@ function Invoke-DumplingsTaskLoop {
       $CoordinatorSeeds = [Collections.Generic.List[object]]::new()
       foreach ($PlanEntry in $PluginPlan.Entries) {
         if (($PlanEntry.Activation ?? 'Eager') -ceq 'Host' -or -not $PlanEntry.Runtime) { continue }
-        if ([IO.File]::Exists($PlanEntry.Runtime) -and
-          ([IO.File]::ReadAllText($PlanEntry.Runtime) -cmatch '\$Context\.On\(\s*[''"](?:runner:starting|runner:stopping|task-loop:planned|worker:before-forced-stop)[''"]')) {
+        if (Test-HasCoordinatorLifecycleHook -RuntimePath $PlanEntry.Runtime) {
           $CoordinatorSeeds.Add($PlanEntry)
         }
       }
@@ -180,6 +199,10 @@ function Invoke-DumplingsTaskLoop {
       }
     }
 
+    if ($EffectiveIsolation -eq 'Process') {
+      $CoordinatorRpcBroker = CoordinatorRpc\New-DumplingsCoordinatorRpcBroker
+    }
+
     $IsInlineWorker = $ThrottleLimit -eq 1 -and $EffectiveIsolation -eq 'ThreadJob'
     $Context = [ordered]@{
       RootPath                 = $RootPath
@@ -190,6 +213,7 @@ function Invoke-DumplingsTaskLoop {
       Secret                   = $HostContext.Secret
       DefaultParameterValues   = $HostContext.DefaultParameterValues
       Storage                  = $HostContext.Storage
+      TaskExports              = $TaskExports
       CachePath                = $CachePath
       OutputPath               = $OutputPath
       Plan                     = $Plan
@@ -206,29 +230,33 @@ function Invoke-DumplingsTaskLoop {
       CoordinatorPluginIds     = if ($IsInlineWorker) { $CoordinatorPluginIds } else { @() }
     }
     $RunnerHookContext = [ordered]@{
-      RootPath      = $RootPath
-      ModulePath    = $ModulePath
-      Preference    = $HostContext.Preference
-      Storage       = $HostContext.Storage
-      CachePath     = $CachePath
-      OutputPath    = $OutputPath
-      IsParallel    = $Context.IsParallel
-      ThrottleLimit = [int]$ThrottleLimit
-      TaskStates    = $Scheduler.States
-      RunningJobs   = @()
-      StopReason    = 'Completed'
-      Registry      = $Registry
-      Scope         = $RunScope
-      Items         = [ordered]@{}
-      HookName      = $null
-      HookPath      = $null
+      RootPath        = $RootPath
+      ModulePath      = $ModulePath
+      Preference      = $HostContext.Preference
+      Storage         = $HostContext.Storage
+      CachePath       = $CachePath
+      OutputPath      = $OutputPath
+      IsParallel      = $Context.IsParallel
+      ThrottleLimit   = [int]$ThrottleLimit
+      WorkerIsolation = $EffectiveIsolation
+      CoordinatorRpc  = $CoordinatorRpcBroker
+      TaskStates      = $Scheduler.States
+      RunningJobs     = @()
+      StopReason      = 'Completed'
+      Registry        = $Registry
+      Scope           = $RunScope
+      Items           = [ordered]@{}
+      HookName        = $null
+      HookPath        = $null
     }
 
     if ($Runtime) {
       PluginRuntime\Invoke-DumplingsPluginHook -Runtime $Runtime -Name 'task-loop:starting' -Context $RunnerHookContext
+      PluginRuntime\Invoke-DumplingsPluginHook -Runtime $Runtime -Name 'providers:register' -Context $RunnerHookContext
       PluginRuntime\Invoke-DumplingsPluginHook -Runtime $Runtime -Name 'runner:starting' -Context $RunnerHookContext
     }
     if ($CoordinatorPluginRuntime) {
+      PluginRuntime\Invoke-DumplingsPluginHook -Runtime $CoordinatorPluginRuntime -Name 'providers:register' -Context $RunnerHookContext
       PluginRuntime\Invoke-DumplingsPluginHook -Runtime $CoordinatorPluginRuntime -Name 'runner:starting' -Context $RunnerHookContext
     }
     ModuleHooks\Invoke-DumplingsModuleHook -Plan $HookPlan -Name RunnerStarting -Context $RunnerHookContext
@@ -266,13 +294,14 @@ function Invoke-DumplingsTaskLoop {
         LazyPluginImport       = $LazyPluginImport
         PassThru               = [bool]$PassThru
         IsParallel             = ($ThrottleLimit -gt 1)
+        IpcPipeName            = if ($null -ne $CoordinatorRpcBroker) { $CoordinatorRpcBroker.PipeName } else { $null }
+        IpcAuthToken           = if ($null -ne $CoordinatorRpcBroker) { $CoordinatorRpcBroker.AuthToken } else { $null }
       }
       Export-Clixml -LiteralPath $InitPath -InputObject $InitPayload -Depth 10 -Force
 
       $FreeSlots = [Collections.Generic.Queue[int]]::new()
       foreach ($Slot in 0..($ThrottleLimit - 1)) { $FreeSlots.Enqueue($Slot) }
       $Seq = 0
-      $ForcedHookFired = $false
       $TaskObservers = $Context.TaskObservers
 
       while ($Scheduler.CompletedCount -lt $Scheduler.Count) {
@@ -286,10 +315,32 @@ function Invoke-DumplingsTaskLoop {
           $Context.Tracker[$SlotName] = $NextTask
           $ResultPath = Join-Path $CachePath "proc-result-${SlotId}-${Seq}.clixml"
           $DynamicTaskPath = $null
+          $DependencyExportsPath = $null
           $NextRecord = $Plan.Tasks[$NextTask]
           if ($NextRecord -and $NextRecord.PSObject.Properties['IsDynamic'] -and $NextRecord.IsDynamic) {
             $DynamicTaskPath = Join-Path $CachePath "proc-dyn-${SlotId}-${Seq}.clixml"
             $NextRecord | Export-Clixml -LiteralPath $DynamicTaskPath -Depth 12 -Force
+          }
+
+          $DeclaredDeps = @()
+          if ($NextRecord -and $NextRecord.PSObject.Properties['DependsOn'] -and $null -ne $NextRecord.DependsOn) {
+            $DeclaredDeps = @($NextRecord.DependsOn)
+          } elseif ($null -ne $Plan.Dependencies) {
+            $DepList = $Plan.Dependencies[$NextTask]
+            if ($null -ne $DepList) { $DeclaredDeps = @($DepList) }
+          }
+          if ($DeclaredDeps.Count -gt 0) {
+            $DepMap = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
+            foreach ($DepName in $DeclaredDeps) {
+              $Committed = $null
+              if ($TaskExports.TryGetValue([string]$DepName, [ref]$Committed) -and $null -ne $Committed) {
+                $DepMap[[string]$DepName] = $Committed
+              } else {
+                $DepMap[[string]$DepName] = [ordered]@{}
+              }
+            }
+            $DependencyExportsPath = Join-Path $CachePath "proc-deps-${SlotId}-${Seq}.clixml"
+            $DepMap | Export-Clixml -LiteralPath $DependencyExportsPath -Depth 16 -Force
           }
 
           $StartInfo = [Diagnostics.ProcessStartInfo]::new()
@@ -303,6 +354,10 @@ function Invoke-DumplingsTaskLoop {
             $WorkerArgs.Add('-DynamicTaskPath')
             $WorkerArgs.Add($DynamicTaskPath)
           }
+          if ($DependencyExportsPath) {
+            $WorkerArgs.Add('-DependencyExportsPath')
+            $WorkerArgs.Add($DependencyExportsPath)
+          }
           foreach ($Arg in $WorkerArgs) {
             $null = $StartInfo.ArgumentList.Add($Arg)
           }
@@ -311,21 +366,24 @@ function Invoke-DumplingsTaskLoop {
           $TaskStartedAt = [Diagnostics.Stopwatch]::GetTimestamp()
           if ($null -ne $TaskObservers) { $TaskObservers.NotifyStart($NextTask, $SlotName, $TaskStartedAt) }
           $ActiveProcesses.Add(@{
-              SlotId          = $SlotId
-              WorkerName      = $SlotName
-              TaskName        = $NextTask
-              Process         = $Proc
-              StdOutTask      = $Proc.StandardOutput.ReadToEndAsync()
-              StdErrTask      = $Proc.StandardError.ReadToEndAsync()
-              ResultPath      = $ResultPath
-              DynamicTaskPath = $DynamicTaskPath
-              StartedAt       = $TaskStartedAt
-              Deadline        = $TaskStartedAt + [long]($EffectiveTimeout * [Diagnostics.Stopwatch]::Frequency)
+              SlotId                = $SlotId
+              WorkerName            = $SlotName
+              TaskName              = $NextTask
+              Process               = $Proc
+              StdOutTask            = $Proc.StandardOutput.ReadToEndAsync()
+              StdErrTask            = $Proc.StandardError.ReadToEndAsync()
+              ResultPath            = $ResultPath
+              DynamicTaskPath       = $DynamicTaskPath
+              DependencyExportsPath = $DependencyExportsPath
+              StartedAt             = $TaskStartedAt
+              Deadline              = $TaskStartedAt + [long]($EffectiveTimeout * [Diagnostics.Stopwatch]::Frequency)
             })
         }
 
         if ($ActiveProcesses.Count -eq 0) { break }
 
+        # Enforce process completion and timeout supervision BEFORE draining coordinator RPCs
+        # so expired child processes are terminated rather than served delayed side effects.
         $Progressed = $false
         $Now = [Diagnostics.Stopwatch]::GetTimestamp()
         for ($i = $ActiveProcesses.Count - 1; $i -ge 0; $i--) {
@@ -336,16 +394,85 @@ function Invoke-DumplingsTaskLoop {
             $Outcome = 'Failed'
             $Snapshot = $null
             $SpawnedFromProcess = @()
+            $ExportsFromProcess = $null
             try {
               $null = [Threading.Tasks.Task]::WaitAll(@($Entry.StdOutTask, $Entry.StdErrTask), 5000)
               if ([IO.File]::Exists($Entry.ResultPath)) {
-                $Res = Import-Clixml -LiteralPath $Entry.ResultPath -ErrorAction Stop
-                $Outcome = $Res.Outcome
-                $Snapshot = $Res.Snapshot
-                if ($Res.Contains('SpawnedTasks') -and $null -ne $Res.SpawnedTasks) {
-                  $SpawnedFromProcess = @($Res.SpawnedTasks | Where-Object { $_ -is [Collections.IDictionary] -and -not [string]::IsNullOrWhiteSpace([string]$_['Name']) })
+                $Res = $null
+                try {
+                  $Res = Import-Clixml -LiteralPath $Entry.ResultPath -ErrorAction Stop
+                } catch {
+                  $RunnerHookContext.StopReason = 'WorkerFailure'
+                  Write-Log "Process worker $($Entry.WorkerName) produced malformed result CLIXML for '$($Entry.TaskName)': $($_.Exception.Message)" -Level Error
+                  $Res = $null
                 }
-                if ($Res.Error) { Write-Log "$($Entry.WorkerName) [$($Entry.TaskName)]: $($Res.Error)" -Level Error }
+                if ($null -ne $Res) {
+                  $ValidShape = ($Res -is [Collections.IDictionary]) -and
+                    $Res.Contains('TaskName') -and ([string]$Res['TaskName'] -ceq $Entry.TaskName) -and
+                    $Res.Contains('Outcome') -and ([string]$Res['Outcome'] -cin 'Succeeded', 'Skipped', 'Failed')
+                  if (-not $ValidShape) {
+                    $RunnerHookContext.StopReason = 'WorkerFailure'
+                    Write-Log "Process worker $($Entry.WorkerName) returned an invalid result payload for '$($Entry.TaskName)'." -Level Error
+                  } else {
+                    $CandidateOutcome = [string]$Res['Outcome']
+                    $CandidateSnapshot = if ($Res.Contains('Snapshot')) { $Res['Snapshot'] } else { $null }
+                    $CandidateExports = $null
+                    $CandidateSpawns = [Collections.Generic.List[object]]::new()
+                    $ResultValid = $true
+
+                    if ($CandidateOutcome -eq 'Succeeded') {
+                      if ($Res.Contains('TaskExports') -and $null -ne $Res['TaskExports']) {
+                        if ($Res['TaskExports'] -is [Collections.IDictionary]) {
+                          try {
+                            $CandidateExports = Copy-DumplingsDetachedPayload -Value $Res['TaskExports'] -RootPath "Export($($Entry.TaskName))"
+                          } catch {
+                            $ResultValid = $false
+                            Write-Log "Process worker $($Entry.WorkerName) returned invalid task exports for '$($Entry.TaskName)': $($_.Exception.Message)" -Level Error
+                          }
+                        } else {
+                          $ResultValid = $false
+                          Write-Log "Process worker $($Entry.WorkerName) returned non-dictionary task exports for '$($Entry.TaskName)'." -Level Error
+                        }
+                      }
+                      if ($ResultValid -and $Res.Contains('SpawnedTasks') -and $null -ne $Res['SpawnedTasks']) {
+                        $RawSpawnsObj = $Res['SpawnedTasks']
+                        $IsSpawnList = ($RawSpawnsObj -is [Collections.IList]) -or
+                          ($RawSpawnsObj -is [psobject] -and $RawSpawnsObj.BaseObject -is [Collections.IList])
+                        if (-not $IsSpawnList) {
+                          $ResultValid = $false
+                          Write-Log "Process worker $($Entry.WorkerName) returned non-list SpawnedTasks for '$($Entry.TaskName)'." -Level Error
+                        } else {
+                          foreach ($RawSpawn in @($RawSpawnsObj)) {
+                            $SpawnOk = ($RawSpawn -is [Collections.IDictionary]) -and
+                              $RawSpawn.Contains('Name') -and -not [string]::IsNullOrWhiteSpace([string]$RawSpawn['Name']) -and
+                              $RawSpawn.Contains('ScriptText') -and -not [string]::IsNullOrWhiteSpace([string]$RawSpawn['ScriptText']) -and
+                              $RawSpawn.Contains('Config') -and ($RawSpawn['Config'] -is [Collections.IDictionary])
+                            if (-not $SpawnOk) {
+                              $ResultValid = $false
+                              Write-Log "Process worker $($Entry.WorkerName) returned a malformed dynamic task descriptor for '$($Entry.TaskName)'." -Level Error
+                              break
+                            }
+                            $CandidateSpawns.Add($RawSpawn)
+                          }
+                        }
+                      }
+                    }
+
+                    if ($ResultValid) {
+                      $Outcome = $CandidateOutcome
+                      $Snapshot = $CandidateSnapshot
+                      $ExportsFromProcess = $CandidateExports
+                      $SpawnedFromProcess = $CandidateSpawns.ToArray()
+                    } else {
+                      $RunnerHookContext.StopReason = 'WorkerFailure'
+                      $Outcome = 'Failed'
+                      $Snapshot = $null
+                      $ExportsFromProcess = $null
+                      $SpawnedFromProcess = @()
+                    }
+                    if ($Res.Contains('Error') -and $Res['Error']) { Write-Log "$($Entry.WorkerName) [$($Entry.TaskName)]: $($Res['Error'])" -Level Error }
+                  }
+                }
               } elseif ($Entry.Process.ExitCode -ne 0) {
                 $RunnerHookContext.StopReason = 'WorkerFailure'
                 $ErrText = if ($Entry.StdErrTask.IsCompletedSuccessfully) { $Entry.StdErrTask.Result.Trim() } else { '' }
@@ -359,6 +486,12 @@ function Invoke-DumplingsTaskLoop {
               if ($Entry.DynamicTaskPath -and [IO.File]::Exists($Entry.DynamicTaskPath)) {
                 try { [IO.File]::Delete($Entry.DynamicTaskPath) } catch { $null = $_ }
               }
+              if ($Entry.DependencyExportsPath -and [IO.File]::Exists($Entry.DependencyExportsPath)) {
+                try { [IO.File]::Delete($Entry.DependencyExportsPath) } catch { $null = $_ }
+              }
+              if ($Outcome -eq 'Succeeded' -and $null -ne $ExportsFromProcess -and $ExportsFromProcess.get_Count() -gt 0) {
+                $TaskExports[$Entry.TaskName] = $ExportsFromProcess
+              }
               foreach ($Spawn in $SpawnedFromProcess) {
                 $ChildName = [string]$Spawn['Name']
                 $ChildRecord = [pscustomobject]@{
@@ -371,6 +504,7 @@ function Invoke-DumplingsTaskLoop {
                   InitialState = $Spawn['InitialState']
                   LastState    = $Spawn['LastState']
                   TaskPreset   = $null
+                  DependsOn    = [string[]]$Spawn['DependsOn']
                   IsDynamic    = $true
                   ParentTask   = $Entry.TaskName
                 }
@@ -394,22 +528,10 @@ function Invoke-DumplingsTaskLoop {
             if ($PassThru -and $null -ne $Snapshot) { Write-Output -InputObject $Snapshot }
           } elseif ($Now -ge $Entry.Deadline) {
             $Progressed = $true
+            $HadProcessTimeout = $true
             $ActiveProcesses.RemoveAt($i)
             $RunnerHookContext.StopReason = 'Timeout'
             Write-Log "$($Entry.WorkerName) timed out after ${EffectiveTimeout}s on task '$($Entry.TaskName)'; terminating process tree." -Level Warning
-            if (-not $ForcedHookFired) {
-              $ForcedHookFired = $true
-              if ($CoordinatorPluginRuntime) {
-                try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $CoordinatorPluginRuntime -Name 'worker:before-forced-stop' -Context $RunnerHookContext -Reverse }
-                catch { Write-Log "Forced-stop coordinator plugin hook failed: $_" -Level Warning }
-              }
-              if ($Runtime) {
-                try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $Runtime -Name 'worker:before-forced-stop' -Context $RunnerHookContext -Reverse }
-                catch { Write-Log "Forced-stop plugin hook failed: $_" -Level Warning }
-              }
-              try { ModuleHooks\Invoke-DumplingsModuleHook -Plan $HookPlan -Name BeforeForcedWorkerStop -Context $RunnerHookContext }
-              catch { Write-Log "Forced-stop cleanup failed: $_" -Level Warning }
-            }
             try {
               if (-not $Entry.Process.HasExited) {
                 $Entry.Process.Kill($true)
@@ -424,6 +546,9 @@ function Invoke-DumplingsTaskLoop {
               if ($Entry.DynamicTaskPath -and [IO.File]::Exists($Entry.DynamicTaskPath)) {
                 try { [IO.File]::Delete($Entry.DynamicTaskPath) } catch { $null = $_ }
               }
+              if ($Entry.DependencyExportsPath -and [IO.File]::Exists($Entry.DependencyExportsPath)) {
+                try { [IO.File]::Delete($Entry.DependencyExportsPath) } catch { $null = $_ }
+              }
               $Scheduler.FailWorker($Entry.WorkerName)
               if ($Performance) { $Performance.Record('TaskExecution', $Entry.StartedAt) }
               if ($null -ne $TaskObservers) { $TaskObservers.NotifyComplete($Entry.TaskName, $Entry.WorkerName, 'TimedOut', $Entry.StartedAt) }
@@ -431,7 +556,13 @@ function Invoke-DumplingsTaskLoop {
             }
           }
         }
-        if (-not $Progressed) { [Threading.Thread]::Sleep(25) }
+        if ($null -ne $CoordinatorRpcBroker -and $ActiveProcesses.Count -gt 0) {
+          if ($CoordinatorRpcBroker.Server.WaitForRequest($(if ($Progressed) { 0 } else { 25 }))) {
+            $null = CoordinatorRpc\Invoke-DumplingsCoordinatorRpcDrain -Broker $CoordinatorRpcBroker
+          }
+        } elseif (-not $Progressed) {
+          [Threading.Thread]::Sleep(25)
+        }
       }
     } elseif ($ThrottleLimit -eq 1) {
       & $WorkerPath -Context $Context -WorkerId 0 -PassThru:$PassThru
@@ -468,7 +599,7 @@ function Invoke-DumplingsTaskLoop {
     if ($Scheduler) { $Scheduler.Cancel() }
     if ($RunnerHookContext) {
       $RunnerHookContext.RunningJobs = @($Jobs | Where-Object State -In Running, NotStarted)
-      if ($RunnerHookContext.RunningJobs.Count) {
+      if ($RunnerHookContext.RunningJobs.Count -or $ActiveProcesses.Count -or $HadProcessTimeout) {
         if ($CoordinatorPluginRuntime) {
           try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $CoordinatorPluginRuntime -Name 'worker:before-forced-stop' -Context $RunnerHookContext -Reverse }
           catch { Write-Log "Forced-stop coordinator plugin hook failed: $_" -Level Warning }
@@ -489,9 +620,18 @@ function Invoke-DumplingsTaskLoop {
             $null = $Entry.Process.WaitForExit(5000)
           }
         } catch { $null = $_ }
-        finally { $Entry.Process.Dispose() }
+        finally {
+          $Entry.Process.Dispose()
+          if ($Entry.ResultPath -and [IO.File]::Exists($Entry.ResultPath)) { try { [IO.File]::Delete($Entry.ResultPath) } catch { $null = $_ } }
+          if ($Entry.DynamicTaskPath -and [IO.File]::Exists($Entry.DynamicTaskPath)) { try { [IO.File]::Delete($Entry.DynamicTaskPath) } catch { $null = $_ } }
+          if ($Entry.DependencyExportsPath -and [IO.File]::Exists($Entry.DependencyExportsPath)) { try { [IO.File]::Delete($Entry.DependencyExportsPath) } catch { $null = $_ } }
+        }
       }
       $ActiveProcesses.Clear()
+    }
+    if ($null -ne $CoordinatorRpcBroker) {
+      # Dispose immediately without draining queued RPCs from killed/timed-out workers.
+      try { $CoordinatorRpcBroker.Server.Dispose() } catch { $null = $_ }
     }
     if ($Jobs.Count) {
       if ($null -ne $RemoveJobCommand) {

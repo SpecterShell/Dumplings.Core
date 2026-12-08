@@ -81,6 +81,7 @@ try {
     })
 
   # Helper closure for importing one plugin's modules (and any unloaded dependencies) on demand or eagerly.
+  $DumplingsImportCoreLibraries = $PSScriptRoot
   $DumplingsImportLoadOne = {
     param([string]$TargetId)
     if ($DumplingsImportLoadedSet.Contains($TargetId)) { return }
@@ -120,7 +121,13 @@ try {
           }
         }
       }
-      if ($Item.Initialize) { $null = . $Item.Initialize }
+      if ($Item.Initialize) {
+        $TaskProvPath = [IO.Path]::GetFullPath((Join-Path $DumplingsImportCoreLibraries 'TaskProviders.psm1'))
+        if (Get-Module -All | Where-Object Path -EQ $TaskProvPath) {
+          Import-Module -Name $TaskProvPath -Scope Local -ErrorAction SilentlyContinue
+        }
+        $null = . $Item.Initialize
+      }
     }
   }.GetNewClosure()
 
@@ -319,7 +326,7 @@ try {
   DumplingsImportEffectiveActivation, DumplingsImportIsDeferredLazy, DumplingsImportPrevLazyCtx,
   DumplingsImportAllowedMods, DumplingsImportModPath,
   DumplingsImportSelectedIds, DumplingsImportQueue, DumplingsImportAct, DumplingsImportInclude,
-  DumplingsImportCurr, DumplingsImportDep, DumplingsImportFilteredEntries, DumplingsImportLoadOne,
+  DumplingsImportCurr, DumplingsImportDep, DumplingsImportFilteredEntries, DumplingsImportCoreLibraries, DumplingsImportLoadOne,
   DumplingsImportModule, DumplingsImportDefinitions, DumplingsImportCatalog, DumplingsImportOwners,
   DumplingsImportHasRuntime, DumplingsImportActiveInstances, DumplingsImportInstId, DumplingsImportInstSpec,
   DumplingsImportGroups, DumplingsImportRows, DumplingsImportAllDefinitions, DumplingsImportStartParams,

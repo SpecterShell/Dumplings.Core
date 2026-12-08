@@ -322,43 +322,70 @@ function Resolve-PluginLoadEntry {
   $Entries
 }
 
-function Read-DumplingsTaskConfiguration {
+function Resolve-DumplingsTaskConfiguration {
   <#
   .SYNOPSIS
-    Read a legacy task map or fold task-local preset rows against immutable runner defaults.
-  .PARAMETER Path
-    The task's Config.yaml.
+    Fold a task configuration document (disk map/sequence or in-memory dynamic map) against root runner defaults.
+  .PARAMETER Document
+    Parsed YAML document (IDictionary or IList) or in-memory dynamic task config dictionary.
   .PARAMETER Plan
     The root load plan. Required for scoped rows. Its store catalog is the trust boundary.
+  .PARAMETER DocumentPath
+    Optional file path when loaded from disk; $null for in-memory dynamic tasks.
+  .PARAMETER DocumentDirectory
+    Optional origin directory for relative paths in Document; omit or $null for in-memory overrides.
+  .PARAMETER SourceLabel
+    Human-readable task/file label used in error messages.
+  .PARAMETER RootOnly
+    Enforce root-only provider eligibility (rejects task-provider types declared only in the store catalog without a root TaskDefaults row).
   #>
   [CmdletBinding()]
   param (
-    [Parameter(Mandatory)]
-    [ArgumentCompleter({ param($c, $p, $w, $a, $b) Completion\Complete-DumplingsYamlPath -WordToComplete $w -RoleDescription 'Task Config.yaml file' })]
-    [string]$Path,
-    $Plan
+    [Parameter(Mandatory)]$Document,
+    $Plan,
+    [AllowNull()][string]$DocumentPath,
+    [AllowNull()][string]$DocumentDirectory,
+    [string]$SourceLabel,
+    [switch]$RootOnly
   )
 
-  $File = Get-Item -LiteralPath $Path -ErrorAction Stop
-  $Document = Read-PluginConfigurationDocument $File
-  if ($Document -is [Collections.IDictionary] -and $Document.get_Count()) {
+  $EffectiveLabel = if (-not [string]::IsNullOrWhiteSpace($SourceLabel)) {
+    $SourceLabel
+  } elseif (-not [string]::IsNullOrWhiteSpace($DocumentPath)) {
+    $DocumentPath
+  } else {
+    'in-memory task configuration'
+  }
+
+  $WorkingDocument = $Document
+  if ($WorkingDocument -is [Collections.IDictionary] -and $WorkingDocument.get_Count()) {
+    $MapCopy = Execution\Copy-DumplingsTaskConfiguration $WorkingDocument
+    $TaskType = [string]$MapCopy['Type']
     $Defaults = @(if ($Plan -and $Plan.TaskDefaults.Count) {
-        $Plan.TaskDefaults.get_Values() | Where-Object { $Plan.Catalog[$_.Name].Metadata.TaskType -eq $Document['Type'] }
+        $Plan.TaskDefaults.get_Values() | Where-Object { $Plan.Catalog[$_.Name].Metadata.TaskType -eq $TaskType }
       })
-    if ($Defaults.Count -gt 1) { throw "Multiple task-provider defaults match the legacy task in '$Path'. Select a row by ID." }
-    if (!$Defaults.Count) { return @{ Config = $Document; TaskPreset = $null } }
-    $Document.Remove('Type')
-    $LegacyRow = [ordered]@{ id = $Defaults[0].Id; config = $Document }
-    $Document = [Collections.Generic.List[object]]::new()
-    $Document.Add($LegacyRow)
-  } elseif ($Document -isnot [Collections.IList] -or $Document -is [array]) {
-    throw "Expected one runner preset row sequence in '$($File.FullName)'."
+    if ($Defaults.Count -gt 1) { throw "Multiple task-provider defaults match the legacy task in '$EffectiveLabel'. Select a row by ID." }
+    if (!$Defaults.Count) {
+      if ($RootOnly -and $Plan -and $Plan.Catalog -and -not [string]::IsNullOrWhiteSpace($TaskType)) {
+        $CatalogMatch = @($Plan.Catalog.get_Values() | Where-Object { $_.Metadata -and $_.Metadata.Contains('TaskType') -and $_.Metadata.TaskType -eq $TaskType })
+        if ($CatalogMatch.Count -gt 0) {
+          throw "Dynamic task '$EffectiveLabel' requests task type '$TaskType' which is not enabled in the root preset's task defaults."
+        }
+      }
+      return @{ Config = $MapCopy; TaskPreset = $null }
+    }
+    $MapCopy.Remove('Type')
+    $LegacyRow = [ordered]@{ id = $Defaults[0].Id; config = $MapCopy }
+    $WorkingDocument = [Collections.Generic.List[object]]::new()
+    $WorkingDocument.Add($LegacyRow)
+  } elseif ($WorkingDocument -isnot [Collections.IList] -or $WorkingDocument -is [array]) {
+    throw "Expected one runner preset row sequence in '$EffectiveLabel'."
   } elseif (!$Plan) {
-    throw "Task configuration '$Path' requires a root plugin plan for preset rows."
+    throw "Task configuration '$EffectiveLabel' requires a root plugin plan for preset rows."
   }
 
   $BaseGroups = if ($Plan.PSObject.Properties['Groups']) { $Plan.Groups } else { $null }
-  $Folded = PluginPreset\Read-DumplingsPresetRows -Document $Document -DocumentDirectory $File.DirectoryName `
+  $Folded = PluginPreset\Read-DumplingsPresetRows -Document $WorkingDocument -DocumentDirectory $DocumentDirectory `
     -BaseRows $Plan.RowIndex -BaseGroups $BaseGroups -DisallowStores
   $Rows = $Folded.Rows
   $Groups = $Folded.Groups
@@ -367,7 +394,7 @@ function Read-DumplingsTaskConfiguration {
     if (!$Plan.Catalog.Contains($Row.Name)) { throw "Unknown plugin '$($Row.Name)' on task row '$($Row.Id)'." }
   }
   $Tasks = @($Rows.get_Values() | Where-Object { !(Test-EffectiveRowDisabled $_ $Groups) -and $Plan.Catalog[$_.Name].Metadata.Contains('TaskType') })
-  if ($Tasks.Count -ne 1) { throw "Expected exactly one enabled task-provider row in '$Path'." }
+  if ($Tasks.Count -ne 1) { throw "Expected exactly one enabled task-provider row in '$EffectiveLabel'." }
   $Entry = $Tasks[0]
   if ($Entry.Group) { throw "Task-provider row '$($Entry.Id)' cannot declare a service group." }
   $Descriptor = $Plan.Catalog[$Entry.Name]
@@ -402,7 +429,7 @@ function Read-DumplingsTaskConfiguration {
   @{
     Config     = $Config
     TaskPreset = @{
-      Path      = $File.FullName
+      Path      = $DocumentPath
       RootPath  = $Plan.PresetPath
       EntryId   = $Entry.Id
       Origin    = $Entry.Origins
@@ -412,6 +439,28 @@ function Read-DumplingsTaskConfiguration {
       HookPlan  = $null
     }
   }
+}
+
+function Read-DumplingsTaskConfiguration {
+  <#
+  .SYNOPSIS
+    Read a legacy task map or fold task-local preset rows against immutable runner defaults.
+  .PARAMETER Path
+    The task's Config.yaml.
+  .PARAMETER Plan
+    The root load plan. Required for scoped rows. Its store catalog is the trust boundary.
+  #>
+  [CmdletBinding()]
+  param (
+    [Parameter(Mandatory)]
+    [ArgumentCompleter({ param($c, $p, $w, $a, $b) Completion\Complete-DumplingsYamlPath -WordToComplete $w -RoleDescription 'Task Config.yaml file' })]
+    [string]$Path,
+    $Plan
+  )
+
+  $File = Get-Item -LiteralPath $Path -ErrorAction Stop
+  $Document = Read-PluginConfigurationDocument $File
+  Resolve-DumplingsTaskConfiguration -Document $Document -Plan $Plan -DocumentPath $File.FullName -DocumentDirectory $File.DirectoryName -SourceLabel $File.FullName
 }
 
 function Add-DumplingsTaskPluginSelection {
@@ -472,4 +521,4 @@ function Add-DumplingsTaskPluginSelection {
 }
 
 Set-Alias -Name Import-DumplingsPluginLoadPlan -Value (Join-Path $PSScriptRoot 'Import-DumplingsPluginLoadPlan.ps1')
-Export-ModuleMember -Function Get-DumplingsPluginLoadPlan, Export-DumplingsPluginStore, Read-DumplingsTaskConfiguration, Add-DumplingsTaskPluginSelection -Alias Import-DumplingsPluginLoadPlan
+Export-ModuleMember -Function Get-DumplingsPluginLoadPlan, Export-DumplingsPluginStore, Resolve-DumplingsTaskConfiguration, Read-DumplingsTaskConfiguration, Add-DumplingsTaskPluginSelection -Alias Import-DumplingsPluginLoadPlan

@@ -148,12 +148,35 @@ function Copy-DumplingsTaskConfiguration {
   .SYNOPSIS
     Give a worker its own copy of YAML configuration without reparsing the file.
   .PARAMETER Value
-    YAML dictionaries, arrays, or immutable scalar values from the execution plan.
+    YAML dictionaries, arrays, PSCustomObject note graphs, or immutable scalar values from the execution plan.
   .OUTPUTS
     A detached configuration preserving ordering and empty arrays.
   #>
-  param ([AllowNull()]$Value)
-  $Result = [Dumplings.Core.CoreDataHelper]::CopyConfiguration($Value)
+  param ([AllowNull()][psobject]$Value)
+  $Result = [Dumplings.Core.CoreDataHelper]::CopyConfigurationPreservingWrapper($Value)
+  if ($Result -is [array]) { return , $Result }
+  return $Result
+}
+
+function Copy-DumplingsDetachedPayload {
+  <#
+  .SYNOPSIS
+    Strictly validate and deep-copy a bounded, wire-safe payload for dynamic tasks or cross-process exports.
+  .PARAMETER Value
+    Detached dictionaries, lists, PSCustomObject note-property graphs, or wire-safe scalars.
+  .PARAMETER RootPath
+    Logical field name prefix used in validation error messages.
+  .PARAMETER MaxDepth
+    Maximum allowed nesting depth (default 32).
+  .OUTPUTS
+    A fully detached, wire-safe copy.
+  #>
+  param (
+    [AllowNull()][psobject]$Value,
+    [string]$RootPath = '$',
+    [ValidateRange(1, 256)][int]$MaxDepth = 32
+  )
+  $Result = [Dumplings.Core.CoreDataHelper]::CopyDetachedPayloadPreservingWrapper($Value, $RootPath, $MaxDepth, $true)
   if ($Result -is [array]) { return , $Result }
   return $Result
 }
@@ -193,7 +216,7 @@ function Add-DumplingsTask {
     [Collections.IDictionary]$Config = @{},
     [Parameter(Mandatory, ParameterSetName = 'ScriptBlock')][scriptblock]$ScriptBlock,
     [Parameter(Mandatory, ParameterSetName = 'ScriptText')][ValidateNotNullOrWhiteSpace()][string]$Script,
-    [AllowNull()]$Data,
+    [AllowNull()][psobject]$Data,
     [Collections.IDictionary]$InitialState,
     [Collections.IDictionary]$LastState,
     [string[]]$DependsOn = @()
@@ -204,7 +227,7 @@ function Add-DumplingsTask {
     throw 'Add-DumplingsTask can only be called while executing inside an active Dumplings worker task.'
   }
 
-  $ConfigCopy = Copy-DumplingsTaskConfiguration $Config
+  $ConfigCopy = Copy-DumplingsDetachedPayload -Value $Config -RootPath 'Config'
   if ($null -eq $ConfigCopy) { $ConfigCopy = [ordered]@{} }
   if (-not [string]::IsNullOrWhiteSpace($Type)) {
     $ConfigCopy['Type'] = $Type
@@ -221,13 +244,122 @@ function Add-DumplingsTask {
     Name         = $Name
     Config       = $ConfigCopy
     ScriptText   = $ScriptText
-    Data         = if ($PSBoundParameters.ContainsKey('Data')) { Copy-DumplingsTaskConfiguration $Data } else { $null }
-    InitialState = if ($PSBoundParameters.ContainsKey('InitialState') -and $null -ne $InitialState) { Copy-DumplingsTaskConfiguration $InitialState } else { $null }
-    LastState    = if ($PSBoundParameters.ContainsKey('LastState') -and $null -ne $LastState) { Copy-DumplingsTaskConfiguration $LastState } else { $null }
+    Data         = if ($PSBoundParameters.ContainsKey('Data')) { Copy-DumplingsDetachedPayload -Value $Data -RootPath 'Data' } else { $null }
+    InitialState = if ($PSBoundParameters.ContainsKey('InitialState') -and $null -ne $InitialState) { Copy-DumplingsDetachedPayload -Value $InitialState -RootPath 'InitialState' } else { $null }
+    LastState    = if ($PSBoundParameters.ContainsKey('LastState') -and $null -ne $LastState) { Copy-DumplingsDetachedPayload -Value $LastState -RootPath 'LastState' } else { $null }
     DependsOn    = [string[]]@($DependsOn | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
   }
 
   & $Session['TaskSpawner'] $Descriptor
 }
 
-Export-ModuleMember -Function Initialize-DumplingsYamlFast, Read-DumplingsYamlDocument, New-DumplingsTaskScheduler, New-DumplingsPerformanceRecorder, New-DumplingsTaskObserverRegistry, Export-DumplingsPerformance, Copy-DumplingsTaskConfiguration, Add-DumplingsTask
+function Publish-DumplingsTaskExport {
+  <#
+  .SYNOPSIS
+    Publish bounded, wire-safe data from the current task for consumption by declared dependents.
+  .DESCRIPTION
+    Exports are buffered per task and committed only when the task succeeds, before dependent
+    tasks become ready. Failed, skipped, timed-out, or malformed tasks publish no exports.
+  .PARAMETER Key
+    Export key name (case-insensitive within the producer task's export map).
+  .PARAMETER Value
+    Bounded, wire-safe value (dictionaries, lists, PSCustomObject note graphs, or wire-safe scalars).
+  .PARAMETER Data
+    Dictionary of key/value pairs to export.
+  #>
+  [CmdletBinding(DefaultParameterSetName = 'ByKey')]
+  param (
+    [Parameter(Mandatory, ParameterSetName = 'ByKey')][ValidateNotNullOrWhiteSpace()][string]$Key,
+    [Parameter(Mandatory, ParameterSetName = 'ByKey')][AllowNull()][psobject]$Value,
+    [Parameter(Mandatory, ParameterSetName = 'ByMap')][Collections.IDictionary]$Data
+  )
+
+  $Session = Get-Variable -Name DumplingsSessionStorage -Scope Global -ValueOnly -ErrorAction Ignore
+  if ($null -eq $Session -or -not $Session.Contains('TaskExports') -or $null -eq $Session['TaskExports']) {
+    throw 'Publish-DumplingsTaskExport can only be called while executing inside an active Dumplings worker task.'
+  }
+
+  $Exports = $Session['TaskExports']
+  if ($PSCmdlet.ParameterSetName -eq 'ByKey') {
+    $Copied = Copy-DumplingsDetachedPayload -Value $Value -RootPath "Export.$Key"
+    $Exports[$Key] = $Copied
+    return
+  }
+
+  $CopiedMap = Copy-DumplingsDetachedPayload -Value $Data -RootPath 'Export'
+  foreach ($Entry in $CopiedMap.GetEnumerator()) {
+    $EntryKey = [string]$Entry.Key
+    if ([string]::IsNullOrWhiteSpace($EntryKey)) {
+      throw 'Publish-DumplingsTaskExport keys must be non-empty strings.'
+    }
+    $Exports[$EntryKey] = $Entry.Value
+  }
+}
+
+function Get-DumplingsTaskExport {
+  <#
+  .SYNOPSIS
+    Read committed exports published by declared DependsOn producer tasks.
+  .PARAMETER From
+    Specific declared dependency task name to read from.
+  .PARAMETER Key
+    Specific export key to retrieve. When -From is omitted and multiple dependencies export the same key, an error is thrown.
+  .OUTPUTS
+    A detached copy of the requested export value or export dictionary, or $null when the key is absent.
+  #>
+  [CmdletBinding()]
+  param (
+    [ValidateNotNullOrWhiteSpace()][string]$From,
+    [ValidateNotNullOrWhiteSpace()][string]$Key
+  )
+
+  $Session = Get-Variable -Name DumplingsSessionStorage -Scope Global -ValueOnly -ErrorAction Ignore
+  if ($null -eq $Session -or -not $Session.Contains('TaskDependencyExports') -or $null -eq $Session['TaskDependencyExports']) {
+    throw 'Get-DumplingsTaskExport can only be called while executing inside an active Dumplings worker task.'
+  }
+
+  $DepExports = $Session['TaskDependencyExports']
+  if ($PSBoundParameters.ContainsKey('From')) {
+    if (-not $DepExports.Contains($From)) {
+      throw "Task '$From' is not a declared dependency of the current task."
+    }
+    $ProducerMap = $DepExports[$From]
+    if ($PSBoundParameters.ContainsKey('Key')) {
+      if ($null -eq $ProducerMap -or -not $ProducerMap.Contains($Key)) { return $null }
+      $Copied = Copy-DumplingsTaskConfiguration $ProducerMap[$Key]
+      if ($Copied -is [array]) { return , $Copied }
+      return $Copied
+    }
+    if ($null -eq $ProducerMap) { return [ordered]@{} }
+    return (Copy-DumplingsTaskConfiguration $ProducerMap)
+  }
+
+  if ($PSBoundParameters.ContainsKey('Key')) {
+    $Matches = [Collections.Generic.List[string]]::new()
+    $MatchedValue = $null
+    foreach ($ProducerName in $DepExports.get_Keys()) {
+      $ProducerMap = $DepExports[$ProducerName]
+      if ($null -ne $ProducerMap -and $ProducerMap.Contains($Key)) {
+        $Matches.Add([string]$ProducerName)
+        $MatchedValue = $ProducerMap[$Key]
+      }
+    }
+    if ($Matches.Count -eq 0) { return $null }
+    if ($Matches.Count -gt 1) {
+      throw "Export key '$Key' is exported by multiple dependencies ($($Matches -join ', ')). Specify -From to select one producer."
+    }
+    $Copied = Copy-DumplingsTaskConfiguration $MatchedValue
+    if ($Copied -is [array]) { return , $Copied }
+    return $Copied
+  }
+
+  # Preserve ordinal producer names when returning all dependency exports.
+  $AllCopy = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
+  foreach ($ProducerName in $DepExports.get_Keys()) {
+    $ProducerMap = $DepExports[$ProducerName]
+    $AllCopy[[string]$ProducerName] = if ($null -ne $ProducerMap) { Copy-DumplingsTaskConfiguration $ProducerMap } else { [ordered]@{} }
+  }
+  return $AllCopy
+}
+
+Export-ModuleMember -Function Initialize-DumplingsYamlFast, Read-DumplingsYamlDocument, New-DumplingsTaskScheduler, New-DumplingsPerformanceRecorder, New-DumplingsTaskObserverRegistry, Export-DumplingsPerformance, Copy-DumplingsTaskConfiguration, Copy-DumplingsDetachedPayload, Add-DumplingsTask, Publish-DumplingsTaskExport, Get-DumplingsTaskExport
