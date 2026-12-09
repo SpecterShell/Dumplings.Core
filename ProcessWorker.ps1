@@ -42,7 +42,12 @@ $Global:DumplingsCache = $Init.CachePath
 $Global:DumplingsOutput = $Init.OutputPath
 $Global:DumplingsLogIdentifier = @($WokName, $TaskName)
 $Script:DumplingsLogIdentifier = @($WokName, $TaskName)
-if ($Global:DumplingsDefaultParameterValues) { $PSDefaultParameterValues = $Global:DumplingsDefaultParameterValues }
+$PSDefaultParameterValues = [Management.Automation.DefaultParameterDictionary]::new()
+if ($Global:DumplingsDefaultParameterValues -is [Collections.IDictionary]) {
+  foreach ($Entry in $Global:DumplingsDefaultParameterValues.GetEnumerator()) {
+    $PSDefaultParameterValues[$Entry.Key] = $Entry.Value
+  }
+}
 
 $Outcome = 'Failed'
 $Snapshot = $null

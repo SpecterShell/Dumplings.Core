@@ -278,5 +278,353 @@ $Context.Logs.Add('fixture')
     $Report.StopReason | Should -Be 'Timeout'
     $Report.AfterTaskRan | Should -BeFalse
     $Report.ArtifactOpen | Should -BeFalse
+    $Log = Get-Content -LiteralPath "$Root/runner.log" -Raw
+    $Log | Should -Match "timed out while running task 'Timeout'"
+    $Log | Should -Match 'timed out while idle \(last task:'
+  }
+
+  It 'propagates and isolates DefaultParameterValues across <Mode> for file-backed, dynamic, and lazy-loaded task calls' -ForEach @(
+    @{ Mode = 'inline'; Workers = 1; Isolation = 'ThreadJob' }
+    @{ Mode = 'threadjob'; Workers = 2; Isolation = 'ThreadJob' }
+    @{ Mode = 'process'; Workers = 2; Isolation = 'Process' }
+  ) {
+    if ($Missing) { Set-ItResult -Skipped -Because "Missing offline prerequisites: $Missing"; return }
+    $Root = Join-Path $TestDrive "defaults-$Mode"
+
+    # Plugin 1: Task provider supporting both file-backed ScriptPath and dynamic ScriptText
+    $ProviderDir = Join-Path $Root 'Modules/Task.DefaultsProbe'
+    $null = New-Item -ItemType Directory -Path $ProviderDir -Force
+    Set-Content -LiteralPath "$ProviderDir/README.md" 'Offline defaults probe provider'
+    Set-Content -LiteralPath "$ProviderDir/LICENSE" 'Apache-2.0'
+    Set-Content -LiteralPath "$ProviderDir/Plugin.psd1" @'
+@{
+  Id = 'Task.DefaultsProbe'
+  Version = '1.0.0'
+  Description = 'Offline defaults probe provider'
+  License = 'Apache-2.0'
+  PowerShellVersion = '7.4'
+  Dependencies = @()
+  Modules = @()
+  Initialize = 'Initialize.ps1'
+}
+'@
+    Set-Content -LiteralPath "$ProviderDir/Initialize.ps1" @'
+Register-DumplingsTaskProvider -Name ProbeTask -Create {
+  param([Collections.IDictionary]$Properties)
+  $ScriptPath = if ($Properties['Path']) { Join-Path $Properties['Path'] 'Script.ps1' } else { $null }
+  [pscustomobject]@{
+    Name                = $Properties.Name
+    Path                = $Properties['Path']
+    Config              = $Properties.Config
+    ScriptPath          = $ScriptPath
+    ScriptText          = $Properties['ScriptText']
+    IsDynamic           = [bool]$Properties['IsDynamic']
+    InvocationSucceeded = $false
+    InvocationSkipped   = $false
+    CurrentState        = [ordered]@{}
+  }
+}
+'@
+
+    # Plugin 2: Lazy-loaded helper module (no Initialize/Hooks)
+    $LazyDir = Join-Path $Root 'Modules/Lazy.TimeoutProbe'
+    $null = New-Item -ItemType Directory -Path (Join-Path $LazyDir 'Libraries') -Force
+    Set-Content -LiteralPath "$LazyDir/README.md" 'Offline lazy command probe'
+    Set-Content -LiteralPath "$LazyDir/LICENSE" 'Apache-2.0'
+    Set-Content -LiteralPath "$LazyDir/Plugin.psd1" @'
+@{
+  Id = 'Lazy.TimeoutProbe'
+  Version = '1.0.0'
+  Description = 'Offline lazy command probe'
+  License = 'Apache-2.0'
+  PowerShellVersion = '7.4'
+  Dependencies = @()
+  Modules = @('Libraries/Probe.psm1')
+}
+'@
+    Set-Content -LiteralPath "$LazyDir/Libraries/Probe.psm1" @'
+function Get-LazyTimeoutProbe {
+  [CmdletBinding()]
+  param (
+    [int]$ConnectionTimeoutSeconds = 0
+  )
+  return $ConnectionTimeoutSeconds
+}
+Export-ModuleMember -Function Get-LazyTimeoutProbe
+'@
+
+    Set-Content -LiteralPath "$Root/Preset.yaml" @"
+- { id: fixture, name: 'core:plugin-store', config: { path: Modules } }
+- { name: Task.DefaultsProbe }
+- { name: Lazy.TimeoutProbe }
+"@
+    Set-Content -LiteralPath "$Root/Preference.yaml" @'
+Timeout: 60
+DefaultParameterValues:
+  "Invoke-WebRequest:ConnectionTimeoutSeconds": 15
+  "Invoke-WebRequest:OperationTimeoutSeconds": 15
+  "Invoke-WebRequest:MaximumRetryCount": 3
+  "Invoke-WebRequest:RetryIntervalSec": 3
+  "Invoke-RestMethod:ConnectionTimeoutSeconds": 15
+  "Invoke-RestMethod:OperationTimeoutSeconds": 15
+  "Invoke-RestMethod:MaximumRetryCount": 3
+  "Invoke-RestMethod:RetryIntervalSec": 3
+  "Get-LazyTimeoutProbe:ConnectionTimeoutSeconds": 15
+'@
+
+    $FileTaskDir = Join-Path $Root 'Tasks/FileTask'
+    $null = New-Item -ItemType Directory -Path $FileTaskDir -Force
+    Set-Content -LiteralPath "$FileTaskDir/Config.yaml" "Type: ProbeTask`n"
+    Set-Content -LiteralPath "$FileTaskDir/Script.ps1" @'
+param([Parameter(Mandatory)]$Context)
+function Invoke-RestMethod {
+  [CmdletBinding()]
+  param(
+    [Alias('TimeoutSec')][int]$ConnectionTimeoutSeconds = 0,
+    [int]$OperationTimeoutSeconds = 0,
+    [int]$MaximumRetryCount = 0,
+    [int]$RetryIntervalSec = 0
+  )
+  [ordered]@{
+    ConnectionTimeoutSeconds = $ConnectionTimeoutSeconds
+    OperationTimeoutSeconds  = $OperationTimeoutSeconds
+    MaximumRetryCount        = $MaximumRetryCount
+    RetryIntervalSec         = $RetryIntervalSec
+  }
+}
+function Invoke-WebRequest {
+  [CmdletBinding()]
+  param(
+    [Alias('TimeoutSec')][int]$ConnectionTimeoutSeconds = 0,
+    [int]$OperationTimeoutSeconds = 0,
+    [int]$MaximumRetryCount = 0,
+    [int]$RetryIntervalSec = 0
+  )
+  [ordered]@{
+    ConnectionTimeoutSeconds = $ConnectionTimeoutSeconds
+    OperationTimeoutSeconds  = $OperationTimeoutSeconds
+    MaximumRetryCount        = $MaximumRetryCount
+    RetryIntervalSec         = $RetryIntervalSec
+  }
+}
+$Context.CurrentState.RestDefaults = Invoke-RestMethod
+$Context.CurrentState.WebWithTimeoutSec = Invoke-WebRequest -TimeoutSec 30
+$Context.CurrentState.LazyBeforeMutate = Get-LazyTimeoutProbe
+# Mutate task-local defaults and verify neither sibling nor dynamic child tasks see the mutation.
+$PSDefaultParameterValues['Get-LazyTimeoutProbe:ConnectionTimeoutSeconds'] = 999
+$Context.CurrentState.LazyAfterMutate = Get-LazyTimeoutProbe
+Add-DumplingsTask -Name 'DynamicChild' -Type 'ProbeTask' -DependsOn @('FileTask') -ScriptBlock {
+  param([Parameter(Mandatory)]$Context)
+  function Invoke-RestMethod {
+    [CmdletBinding()]
+    param(
+      [int]$ConnectionTimeoutSeconds = 0,
+      [int]$OperationTimeoutSeconds = 0,
+      [int]$MaximumRetryCount = 0,
+      [int]$RetryIntervalSec = 0
+    )
+    [ordered]@{
+      ConnectionTimeoutSeconds = $ConnectionTimeoutSeconds
+      OperationTimeoutSeconds  = $OperationTimeoutSeconds
+      MaximumRetryCount        = $MaximumRetryCount
+      RetryIntervalSec         = $RetryIntervalSec
+    }
+  }
+  $Context.CurrentState.RestDefaults = Invoke-RestMethod
+  $Context.CurrentState.LazyTimeout = Get-LazyTimeoutProbe
+}
+'@
+
+    $SiblingDir = Join-Path $Root 'Tasks/SiblingTask'
+    $null = New-Item -ItemType Directory -Path $SiblingDir -Force
+    Set-Content -LiteralPath "$SiblingDir/Config.yaml" "Type: ProbeTask`nDependsOn:`n- FileTask`n"
+    Set-Content -LiteralPath "$SiblingDir/Script.ps1" @'
+param([Parameter(Mandatory)]$Context)
+$Context.CurrentState.LazyTimeout = Get-LazyTimeoutProbe
+'@
+
+    $Harness = Join-Path $Root 'Invoke-DefaultsProbe.ps1'
+    Set-Content -LiteralPath $Harness -Value @'
+param($Runner, $Root, $Workers, $Isolation)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+Set-Location -LiteralPath $Root
+$env:TMP = $env:TEMP = (New-Item -ItemType Directory -Path "$Root/Temp" -Force).FullName
+Remove-Item -LiteralPath Env:\DUMPLINGS_SECRET -ErrorAction Ignore
+$First = @(& $Runner -Name 'FileTask','SiblingTask' -ThrottleLimit ([int]$Workers) -WorkerIsolation $Isolation -PassThru)
+$Second = $null
+if ([int]$Workers -eq 1) {
+  # Re-run in the same runspace with empty DefaultParameterValues to verify no stale defaults linger.
+  Set-Content -LiteralPath "$Root/Preference.yaml" "Timeout: 60`n"
+  $Second = @(& $Runner -Name 'SiblingTask' -ThrottleLimit 1 -WorkerIsolation $Isolation -PassThru)
+}
+@{ First = $First; Second = $Second } | ConvertTo-Json -Depth 15 | Set-Content -LiteralPath "$Root/results.json"
+'@
+    & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $Harness $Runner $Root $Workers $Isolation *> "$Root/runner.log"
+    if ($LASTEXITCODE) { throw (Get-Content -LiteralPath "$Root/runner.log" -Raw) }
+
+    $Payload = Get-Content -LiteralPath "$Root/results.json" -Raw | ConvertFrom-Json -AsHashtable
+    $First = @($Payload.First)
+    $First.Count | Should -Be 3
+
+    $FileRes = $First | Where-Object { $_.Name -eq 'FileTask' }
+    $FileRes.InvocationSucceeded | Should -BeTrue
+    $FileRes.CurrentState.RestDefaults.ConnectionTimeoutSeconds | Should -Be 15
+    $FileRes.CurrentState.RestDefaults.OperationTimeoutSeconds | Should -Be 15
+    $FileRes.CurrentState.RestDefaults.MaximumRetryCount | Should -Be 3
+    $FileRes.CurrentState.RestDefaults.RetryIntervalSec | Should -Be 3
+    $FileRes.CurrentState.WebWithTimeoutSec.ConnectionTimeoutSeconds | Should -Be 30
+    $FileRes.CurrentState.WebWithTimeoutSec.OperationTimeoutSeconds | Should -Be 15
+    $FileRes.CurrentState.WebWithTimeoutSec.MaximumRetryCount | Should -Be 3
+    $FileRes.CurrentState.WebWithTimeoutSec.RetryIntervalSec | Should -Be 3
+    $FileRes.CurrentState.LazyBeforeMutate | Should -Be 15
+    $FileRes.CurrentState.LazyAfterMutate | Should -Be 999
+
+    $DynamicRes = $First | Where-Object { $_.Name -eq 'DynamicChild' }
+    $DynamicRes.InvocationSucceeded | Should -BeTrue
+    $DynamicRes.CurrentState.RestDefaults.ConnectionTimeoutSeconds | Should -Be 15
+    $DynamicRes.CurrentState.RestDefaults.OperationTimeoutSeconds | Should -Be 15
+    $DynamicRes.CurrentState.LazyTimeout | Should -Be 15
+
+    $SiblingRes = $First | Where-Object { $_.Name -eq 'SiblingTask' }
+    $SiblingRes.InvocationSucceeded | Should -BeTrue
+    $SiblingRes.CurrentState.LazyTimeout | Should -Be 15
+
+    if ($Mode -eq 'inline') {
+      $Second = @($Payload.Second)
+      $Second.Count | Should -Be 3
+      $SecondSibling = $Second | Where-Object { $_.Name -eq 'SiblingTask' }
+      $SecondSibling.InvocationSucceeded | Should -BeTrue
+      $SecondSibling.CurrentState.LazyTimeout | Should -Be 0
+      $SecondFile = $Second | Where-Object { $_.Name -eq 'FileTask' }
+      $SecondFile.CurrentState.LazyBeforeMutate | Should -Be 0
+      $SecondFile.CurrentState.RestDefaults.OperationTimeoutSeconds | Should -Be 0
+    }
+  }
+
+  It 'aborts a stalled loopback HTTP response via Preference.yaml OperationTimeoutSeconds instead of hanging the worker' {
+    if ($Missing) { Set-ItResult -Skipped -Because "Missing offline prerequisites: $Missing"; return }
+    $Root = Join-Path $TestDrive 'stalled-http'
+    Initialize-TaskProviderFixture -Root $Root
+    Set-Content -LiteralPath "$Root/Preference.yaml" @'
+Timeout: 60
+DefaultParameterValues:
+  "Invoke-RestMethod:ConnectionTimeoutSeconds": 2
+  "Invoke-RestMethod:OperationTimeoutSeconds": 1
+  "Invoke-RestMethod:MaximumRetryCount": 0
+'@
+
+    foreach ($Name in 'StalledHttp', 'BlockedChild', 'IndependentOk') {
+      $Dir = Join-Path $Root "Tasks/$Name"
+      $null = New-Item -ItemType Directory -Path $Dir -Force
+      $Depends = if ($Name -eq 'BlockedChild') { "DependsOn:`n- StalledHttp`n" } else { '' }
+      Set-Content -LiteralPath "$Dir/Config.yaml" "Type: SimpleTask`n$Depends"
+    }
+    Set-Content -LiteralPath "$Root/Tasks/StalledHttp/Script.ps1" @'
+param([Parameter(Mandatory)]$Context)
+$Uri = Get-Content -LiteralPath (Join-Path $Global:DumplingsRoot 'stalled-uri.txt') -Raw
+$Sw = [Diagnostics.Stopwatch]::StartNew()
+try {
+  $null = Invoke-RestMethod -Uri $Uri.Trim()
+} finally {
+  $Sw.Stop()
+  Set-Content -LiteralPath (Join-Path $Global:DumplingsRoot 'request-elapsed-ms.txt') ([string]$Sw.ElapsedMilliseconds)
+}
+'@
+    Set-Content -LiteralPath "$Root/Tasks/BlockedChild/Script.ps1" @'
+param([Parameter(Mandatory)]$Context)
+$Context.CurrentState.Ran = $true
+'@
+    Set-Content -LiteralPath "$Root/Tasks/IndependentOk/Script.ps1" @'
+param([Parameter(Mandatory)]$Context)
+Set-Content -LiteralPath (Join-Path $Context.Path 'ok.txt') 'done'
+'@
+
+    $Harness = Join-Path $Root 'Invoke-StalledHttp.ps1'
+    Set-Content -LiteralPath $Harness -Value @'
+param($Runner, $Root)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+if (-not ('CoreStalledHttpFixtureServer' -as [type])) {
+  Add-Type -TypeDefinition @"
+using System;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+
+public sealed class CoreStalledHttpFixtureServer : IDisposable {
+  private readonly TcpListener listener;
+  private readonly CancellationTokenSource cts = new CancellationTokenSource();
+  public int Port { get; }
+
+  public CoreStalledHttpFixtureServer() {
+    listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+    Task.Run(AcceptLoop);
+  }
+
+  private async Task AcceptLoop() {
+    while (!cts.IsCancellationRequested) {
+      TcpClient client;
+      try { client = await listener.AcceptTcpClientAsync(cts.Token).ConfigureAwait(false); }
+      catch { break; }
+      _ = Task.Run(() => HandleClient(client));
+    }
+  }
+
+  private async Task HandleClient(TcpClient client) {
+    using (client) {
+      try {
+        NetworkStream stream = client.GetStream();
+        byte[] buf = new byte[1024];
+        int total = 0;
+        string req = string.Empty;
+        while (!req.Contains("\r\n\r\n") && total < 4096) {
+          int read = await stream.ReadAsync(buf, 0, buf.Length, cts.Token).ConfigureAwait(false);
+          if (read <= 0) break;
+          total += read;
+          req += Encoding.ASCII.GetString(buf, 0, read);
+        }
+        byte[] headerAndPartial = Encoding.ASCII.GetBytes(
+          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 10000\r\n\r\n{\"partial\":");
+        await stream.WriteAsync(headerAndPartial, 0, headerAndPartial.Length, cts.Token).ConfigureAwait(false);
+        await stream.FlushAsync(cts.Token).ConfigureAwait(false);
+        await Task.Delay(TimeSpan.FromSeconds(30), cts.Token).ConfigureAwait(false);
+      } catch { }
+    }
+  }
+
+  public void Dispose() {
+    try { cts.Cancel(); } catch { }
+    try { listener.Stop(); } catch { }
+    cts.Dispose();
+  }
+}
+"@
+}
+Set-Location -LiteralPath $Root
+$env:TMP = $env:TEMP = (New-Item -ItemType Directory -Path "$Root/Temp" -Force).FullName
+Remove-Item -LiteralPath Env:\DUMPLINGS_SECRET -ErrorAction Ignore
+$Server = [CoreStalledHttpFixtureServer]::new()
+try {
+  Set-Content -LiteralPath "$Root/stalled-uri.txt" "http://127.0.0.1:$($Server.Port)/hang"
+  $null = & $Runner -Name 'StalledHttp','BlockedChild','IndependentOk' -ThrottleLimit 2
+} finally {
+  $Server.Dispose()
+}
+'@
+    & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $Harness $Runner $Root *> "$Root/runner.log"
+    if ($LASTEXITCODE) { throw (Get-Content -LiteralPath "$Root/runner.log" -Raw) }
+
+    $Report = Get-Content -LiteralPath "$Root/Outputs/summary.json" -Raw | ConvertFrom-Json
+    $Report.StopReason | Should -Be 'Completed'
+    $Report.States.StalledHttp | Should -Be 'Failed'
+    $Report.States.BlockedChild | Should -Be 'Blocked'
+    $Report.States.IndependentOk | Should -Be 'Succeeded'
+    (Test-Path -LiteralPath "$Root/Tasks/IndependentOk/ok.txt") | Should -BeTrue
+    ([int](Get-Content -LiteralPath "$Root/request-elapsed-ms.txt" -Raw)) | Should -BeLessThan 10000
   }
 }

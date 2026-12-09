@@ -172,6 +172,17 @@ function New-DumplingsProviderTask {
   return $Task
 }
 
+function Get-TaskDefaultParameterDictionary {
+  $BoundDefaults = [Management.Automation.DefaultParameterDictionary]::new()
+  $Defaults = Get-Variable -Name DumplingsDefaultParameterValues -Scope Global -ValueOnly -ErrorAction Ignore
+  if ($Defaults -is [Collections.IDictionary]) {
+    foreach ($Entry in $Defaults.GetEnumerator()) {
+      $BoundDefaults[$Entry.Key] = $Entry.Value
+    }
+  }
+  return $BoundDefaults
+}
+
 function Invoke-DumplingsProviderTask {
   <#
   .SYNOPSIS
@@ -193,6 +204,10 @@ function Invoke-DumplingsProviderTask {
     return
   }
   Write-Log 'Run!'
+  # Bind an invocation-local copy inside the module scope so task scripts and
+  # lazy-loaded helpers inherit Preference.yaml DefaultParameterValues without
+  # cross-task mutation leaks or stale defaults from earlier runs.
+  $PSDefaultParameterValues = Get-TaskDefaultParameterDictionary
   $ScriptPath = Get-TaskContextValue $Task ScriptPath
   if ($ScriptPath -is [string] -and -not [string]::IsNullOrWhiteSpace($ScriptPath)) {
     $null = & $ScriptPath -Context $Task

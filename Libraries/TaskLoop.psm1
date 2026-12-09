@@ -578,7 +578,14 @@ function Invoke-DumplingsTaskLoop {
       if ($Running.Count) {
         $RunnerHookContext.StopReason = 'Timeout'
         $RunnerHookContext.RunningJobs = $Running
-        foreach ($Job in $Running) { Write-Log "$($Job.Name) timed out; last task: $($Context.Tracker[$Job.Name])" -Level Warning }
+        foreach ($Job in $Running) {
+          $ActiveTask = $Scheduler.GetActiveTask($Job.Name)
+          if ($ActiveTask) {
+            Write-Log "$($Job.Name) timed out while running task '$ActiveTask'" -Level Warning
+          } else {
+            Write-Log "$($Job.Name) timed out while idle (last task: $($Context.Tracker[$Job.Name]))" -Level Warning
+          }
+        }
       }
       foreach ($Job in $Jobs) {
         if ($Job.State -eq 'Failed') {

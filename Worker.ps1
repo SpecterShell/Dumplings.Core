@@ -27,7 +27,12 @@ $Global:DumplingsCache = $Context.CachePath
 $Global:DumplingsOutput = $Context.OutputPath
 $Global:DumplingsLogIdentifier = @($WokName)
 $Script:DumplingsLogIdentifier = @($WokName)
-if ($Global:DumplingsDefaultParameterValues) { $PSDefaultParameterValues = $Global:DumplingsDefaultParameterValues }
+$PSDefaultParameterValues = [Management.Automation.DefaultParameterDictionary]::new()
+if ($Global:DumplingsDefaultParameterValues -is [Collections.IDictionary]) {
+  foreach ($Entry in $Global:DumplingsDefaultParameterValues.GetEnumerator()) {
+    $PSDefaultParameterValues[$Entry.Key] = $Entry.Value
+  }
+}
 $WorkerHookContext = [ordered]@{
   RootPath = $Context.RootPath; ModulePath = $Context.ModulePath; Preference = $Context.Preference
   Storage = $Context.Storage; CachePath = $Context.CachePath; OutputPath = $Context.OutputPath

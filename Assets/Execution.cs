@@ -215,6 +215,15 @@ namespace Dumplings.Core
             }
         }
 
+        public string GetActiveTask(string worker)
+        {
+            if (string.IsNullOrEmpty(worker)) return null;
+            lock (gate)
+            {
+                return owners.TryGetValue(worker, out string task) ? task : null;
+            }
+        }
+
         public void FailWorker(string worker)
         {
             lock (gate)

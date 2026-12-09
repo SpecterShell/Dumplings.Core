@@ -173,6 +173,24 @@ Describe 'Dependency-ready task scheduling' {
     $Scheduler.Acquire('two') | Should -BeNullOrEmpty
   }
 
+  It 'reports the active task only for workers currently executing work' {
+    $Scheduler = New-TestScheduler ([ordered]@{ A = @(); B = @() })
+    $Scheduler.GetActiveTask('one') | Should -BeNullOrEmpty
+    $Scheduler.GetActiveTask('') | Should -BeNullOrEmpty
+
+    $Scheduler.Acquire('one') | Should -Be A
+    $Scheduler.GetActiveTask('one') | Should -BeExactly 'A'
+    $Scheduler.GetActiveTask('two') | Should -BeNullOrEmpty
+
+    $null = $Scheduler.Complete('one', 'A', 'Succeeded')
+    $Scheduler.GetActiveTask('one') | Should -BeNullOrEmpty
+
+    $Scheduler.Acquire('two') | Should -Be B
+    $Scheduler.GetActiveTask('two') | Should -BeExactly 'B'
+    $Scheduler.FailWorker('two')
+    $Scheduler.GetActiveTask('two') | Should -BeNullOrEmpty
+  }
+
   It 'wakes waiting thread jobs on completion and cancellation' {
     $Scheduler = New-TestScheduler ([ordered]@{ A = @(); B = @('A') })
     $null = $Scheduler.Acquire('one')
