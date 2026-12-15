@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-#Requires -Version 7.4
+#Requires -Version 7.6
 
 BeforeAll {
   $CoreRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -21,7 +21,7 @@ BeforeAll {
       Version           = "'1.0.0'"
       Description       = "'Cordis lifecycle hook fixture'"
       License           = "'Apache-2.0'"
-      PowerShellVersion = "'7.4'"
+      PowerShellVersion = "'7.6'"
       Dependencies      = '@()'
       Modules           = '@()'
     }

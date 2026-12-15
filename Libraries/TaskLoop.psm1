@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-#Requires -Version 7.4
+#Requires -Version 7.6
 
 Import-Module (Join-Path $PSScriptRoot 'Synchronization.psm1') -ErrorAction Stop
 Import-Module (Join-Path $PSScriptRoot 'ModuleHooks.psm1') -ErrorAction Stop

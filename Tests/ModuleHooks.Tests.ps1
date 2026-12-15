@@ -21,7 +21,7 @@ BeforeAll {
   Version = '1.0.0'
   Description = 'Offline lifecycle fixture'
   License = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   Dependencies = @()
   Modules = @()
   Hooks = @('$HookName')

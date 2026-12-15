@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-#Requires -Version 7.4
+#Requires -Version 7.6
 
 BeforeAll {
   $Script:CoreRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -18,7 +18,7 @@ BeforeAll {
   Version           = '0.1.0'
   Description       = 'Fixture task provider supporting disk and in-memory dynamic tasks.'
   License           = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   Dependencies      = @()
   Modules           = @()
   Initialize        = 'Initialize.ps1'
@@ -177,7 +177,7 @@ $Context.CurrentState['Observed'] = 'parent-done'
     Set-Content -LiteralPath (Join-Path $PubDir 'Plugin.psd1') @'
 @{
   Id = 'Svc.Delivery'; Version = '0.1.0'; Description = 'Fake delivery service'
-  License = 'Apache-2.0'; PowerShellVersion = '7.4'; Dependencies = @(); Modules = @(); Runtime = 'Runtime.ps1'
+  License = 'Apache-2.0'; PowerShellVersion = '7.6'; Dependencies = @(); Modules = @(); Runtime = 'Runtime.ps1'
 }
 '@
     Set-Content -LiteralPath (Join-Path $PubDir 'Runtime.ps1') @'
@@ -198,7 +198,7 @@ $Context.CurrentState['Observed'] = 'parent-done'
     Set-Content -LiteralPath (Join-Path $TaskDir 'Plugin.psd1') @'
 @{
   Id = 'Task.ScopedDyn'; Version = '0.1.0'; Description = 'Scoped dynamic task provider'
-  License = 'Apache-2.0'; PowerShellVersion = '7.4'; Dependencies = @(); Modules = @(); Activation = 'Lazy'
+  License = 'Apache-2.0'; PowerShellVersion = '7.6'; Dependencies = @(); Modules = @(); Activation = 'Lazy'
   TaskType = 'ScopedDyn'; Defaults = 'Defaults.psd1'; Runtime = 'Runtime.ps1'; Initialize = 'Initialize.ps1'
 }
 '@
@@ -245,7 +245,7 @@ Register-DumplingsTaskProvider -Name ScopedDyn -Create {
     Set-Content -LiteralPath (Join-Path $LocalOnlyDir 'Plugin.psd1') @'
 @{
   Id = 'Task.LocalOnly'; Version = '0.1.0'; Description = 'Task-local-only provider'
-  License = 'Apache-2.0'; PowerShellVersion = '7.4'; Dependencies = @(); Modules = @()
+  License = 'Apache-2.0'; PowerShellVersion = '7.6'; Dependencies = @(); Modules = @()
   TaskType = 'LocalOnlyTask'; Initialize = 'Initialize.ps1'
 }
 '@

@@ -13,7 +13,7 @@ BeforeAll {
   Version = '1.0.0'
   Description = 'Offline runner fixture'
   License = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   Dependencies = $Dependencies
   Modules = $Modules
   Initialize = 'Initialize.ps1'

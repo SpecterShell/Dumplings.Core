@@ -58,8 +58,8 @@ function Read-DumplingsPluginDescriptor {
     throw "Invalid plugin package Version in '$Path'."
   }
   $MinimumVersion = $null
-  if (![version]::TryParse($Descriptor.PowerShellVersion, [ref]$MinimumVersion) -or $MinimumVersion -lt [version]'7.4') {
-    throw "PowerShellVersion must be at least 7.4 in '$Path'."
+  if (![version]::TryParse($Descriptor.PowerShellVersion, [ref]$MinimumVersion) -or $MinimumVersion -lt [version]'7.6') {
+    throw "PowerShellVersion must be at least 7.6 in '$Path'."
   }
   foreach ($Key in 'Dependencies', 'Modules', 'Hooks') {
     if (!$Descriptor.Contains($Key)) { continue }

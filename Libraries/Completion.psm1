@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-#Requires -Version 7.4
+#Requires -Version 7.6
 
 # Shared cold-safe PowerShell tab-completion helpers and Cordis-aware completer registration.
 # Never imports plugin code, compiles managed sources, or mutates files during completion.

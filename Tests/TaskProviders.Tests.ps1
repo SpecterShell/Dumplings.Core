@@ -26,7 +26,7 @@ Describe 'Core worker task providers' -Tag Offline {
   Version = '1.0.0'
   Description = 'Offline task provider fixture'
   License = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   Dependencies = @()
   Modules = @()
   Initialize = 'Initialize.ps1'
@@ -302,7 +302,7 @@ $Context.Logs.Add('fixture')
   Version = '1.0.0'
   Description = 'Offline defaults probe provider'
   License = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   Dependencies = @()
   Modules = @()
   Initialize = 'Initialize.ps1'
@@ -337,7 +337,7 @@ Register-DumplingsTaskProvider -Name ProbeTask -Create {
   Version = '1.0.0'
   Description = 'Offline lazy command probe'
   License = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   Dependencies = @()
   Modules = @('Libraries/Probe.psm1')
 }

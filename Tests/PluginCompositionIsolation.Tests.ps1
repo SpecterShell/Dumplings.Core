@@ -1,4 +1,4 @@
-#Requires -Version 7.4
+#Requires -Version 7.6
 # SPDX-License-Identifier: Apache-2.0
 
 Describe 'Plugin service binding isolation' {
@@ -18,7 +18,7 @@ Describe 'Plugin service binding isolation' {
   Version = '1.0.0'
   Description = 'Offline plugin service fixture'
   License = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   Dependencies = @()
   Modules = @($ModuleEntries)
 }

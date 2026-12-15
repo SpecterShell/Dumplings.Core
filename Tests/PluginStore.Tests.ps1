@@ -12,7 +12,7 @@ BeforeAll {
   Version = '1.0.0'
   Description = 'Offline plugin store fixture'
   License = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   $Entries
 }
 "@

@@ -1,6 +1,6 @@
 # Dumplings.Core
 
-Dumplings.Core is the PowerShell 7.4+ task runner for [Dumplings](https://github.com/SpecterShell/Dumplings). It loads preset-selected plugins, schedules tasks and their dependencies, and manages workers and lifecycle hooks.
+Dumplings.Core is the PowerShell 7.6+ task runner for [Dumplings](https://github.com/SpecterShell/Dumplings). It loads preset-selected plugins, schedules tasks and their dependencies, and manages workers and lifecycle hooks.
 
 Tasks contain package-specific behavior. [Dumplings.Plugins](https://github.com/SpecterShell/Dumplings.Plugins) supplies the standard task providers and WinGet services. A preset can register other plugin stores.
 

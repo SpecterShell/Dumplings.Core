@@ -1,4 +1,4 @@
-#Requires -Version 7.4
+#Requires -Version 7.6
 # SPDX-License-Identifier: Apache-2.0
 
 BeforeAll {
@@ -8,7 +8,7 @@ BeforeAll {
     Set-Content -LiteralPath (Join-Path $Owner 'Plugin.psd1') @"
 @{
   Id = '$Id'; Version = '0.1.0'; Description = 'Export fixture'; License = 'MIT'
-  PowerShellVersion = '7.4'; Dependencies = $Dependencies; Modules = @('$Id.psm1')
+  PowerShellVersion = '7.6'; Dependencies = $Dependencies; Modules = @('$Id.psm1')
 }
 "@
     Set-Content -LiteralPath (Join-Path $Owner "$Id.psm1") "function Get-$Id { '$Id' }; Export-ModuleMember -Function Get-$Id"

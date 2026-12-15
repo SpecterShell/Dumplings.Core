@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-#Requires -Version 7.4
+#Requires -Version 7.6
 
 BeforeAll {
   $CoreRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -23,7 +23,7 @@ Describe 'Cordis core:include bundle layers and slim Preset.yaml' {
   Version           = '1.0.0'
   Description       = 'Include fixture'
   License           = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   Dependencies      = @()
   Modules           = @()
   Runtime           = 'Runtime.ps1'
@@ -164,7 +164,7 @@ Describe 'Supervised child-process worker mode (WorkerIsolation=Process)' {
   Version           = '1.0.0'
   Description       = 'Process worker fixture'
   License           = 'Apache-2.0'
-  PowerShellVersion = '7.4'
+  PowerShellVersion = '7.6'
   Dependencies      = @()
   Modules           = @()
   Initialize        = 'Initialize.ps1'
@@ -403,7 +403,7 @@ Set-Content -LiteralPath (Join-Path $Global:DumplingsOutput 'faildep-ran.txt') '
     Set-Content -LiteralPath (Join-Path $BrokerDir 'Plugin.psd1') @'
 @{
   Id = 'Proc.BrokerFixture'; Version = '1.0.0'; Description = 'Fake delivery broker fixture'
-  License = 'Apache-2.0'; PowerShellVersion = '7.4'; Dependencies = @(); Modules = @(); Runtime = 'Runtime.ps1'
+  License = 'Apache-2.0'; PowerShellVersion = '7.6'; Dependencies = @(); Modules = @(); Runtime = 'Runtime.ps1'
 }
 '@
     Set-Content -LiteralPath (Join-Path $BrokerDir 'Runtime.ps1') @'

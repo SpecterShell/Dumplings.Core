@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-#Requires -Version 7.4
+#Requires -Version 7.6
 
 $Script:CoreRootPath = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 foreach ($Library in 'AssemblyCache', 'Synchronization', 'Completion', 'ModuleHooks', 'TaskDependency', 'WorkerState', 'Execution', 'Logging', 'Framework', 'PluginStore', 'PluginPreset', 'PluginRuntime', 'TaskLoop') {

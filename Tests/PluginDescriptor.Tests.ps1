@@ -1,4 +1,4 @@
-#Requires -Version 7.4
+#Requires -Version 7.6
 # SPDX-License-Identifier: Apache-2.0
 
 BeforeAll {
@@ -16,7 +16,7 @@ BeforeAll {
       Version           = "'0.1.0'"
       Description       = "'Descriptor fixture'"
       License           = "'MIT'"
-      PowerShellVersion = "'7.4'"
+      PowerShellVersion = "'7.6'"
       Dependencies      = '@()'
       Modules           = '@()'
     }
@@ -103,7 +103,7 @@ Describe 'Canonical plugin descriptor metadata' {
     $Descriptor.Version | Should -BeExactly '0.1.0'
     $Descriptor.Description | Should -BeExactly 'Descriptor fixture'
     $Descriptor.License | Should -BeExactly 'MIT'
-    $Descriptor.PowerShellVersion | Should -BeExactly '7.4'
+    $Descriptor.PowerShellVersion | Should -BeExactly '7.6'
     $Descriptor.Dependencies | Should -BeExactly @('FixtureBase')
     $Descriptor.Modules | Should -BeExactly @('Modules/Secondary.psm1', 'Primary.psd1')
     $Descriptor.Initialize | Should -BeExactly 'Initialize.ps1'
@@ -119,7 +119,7 @@ Describe 'Canonical plugin descriptor metadata' {
     @{ Case = 'a missing required field'; Omit = @('Modules'); Fields = @{} }
     @{ Case = 'an ID with incorrect casing'; Omit = @(); Fields = @{ Id = "'descriptorfixture'" } }
     @{ Case = 'an invalid package version'; Omit = @(); Fields = @{ Version = "'not-a-version'" } }
-    @{ Case = 'a minimum PowerShell version below 7.4'; Omit = @(); Fields = @{ PowerShellVersion = "'7.3'" } }
+    @{ Case = 'a minimum PowerShell version below 7.6'; Omit = @(); Fields = @{ PowerShellVersion = "'7.5'" } }
     @{ Case = 'a scalar dependency'; Omit = @(); Fields = @{ Dependencies = "'FixtureBase'" } }
     @{ Case = 'a scalar module path'; Omit = @(); Fields = @{ Modules = "'Fixture.psm1'" } }
     @{ Case = 'a non-module entry'; Omit = @(); Fields = @{ Modules = "@('Fixture.ps1')" } }

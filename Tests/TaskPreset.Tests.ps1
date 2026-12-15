@@ -10,7 +10,7 @@ BeforeAll {
     $Owner = New-Item -ItemType Directory -Path (Join-Path $Root "Modules/$Name") -Force
     Set-Content (Join-Path $Owner 'README.md') 'Task preset fixture'
     Set-Content (Join-Path $Owner 'LICENSE') 'Apache-2.0'
-    Set-Content (Join-Path $Owner 'Plugin.psd1') "@{ Id = '$Name'; Version = '1.0.0'; Description = 'Fixture'; License = 'Apache-2.0'; PowerShellVersion = '7.4'; Modules = @(); Dependencies = @(); Runtime = 'Runtime.ps1'; $Descriptor }"
+    Set-Content (Join-Path $Owner 'Plugin.psd1') "@{ Id = '$Name'; Version = '1.0.0'; Description = 'Fixture'; License = 'Apache-2.0'; PowerShellVersion = '7.6'; Modules = @(); Dependencies = @(); Runtime = 'Runtime.ps1'; $Descriptor }"
     Set-Content (Join-Path $Owner 'Runtime.ps1') $Runtime
     if ($Initialize) { Set-Content (Join-Path $Owner 'Initialize.ps1') $Initialize }
   }
