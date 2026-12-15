@@ -15,7 +15,7 @@ Import-Module (Join-Path $PSScriptRoot 'CoordinatorRpc.psm1') -Global -ErrorActi
 function Test-HasCoordinatorLifecycleHook {
   param([string]$RuntimePath)
   if ([string]::IsNullOrWhiteSpace($RuntimePath) -or -not [IO.File]::Exists($RuntimePath)) { return $false }
-  $Pattern = '[''"](?:providers:register|runner:starting|runner:stopping|task-loop:planned|worker:before-forced-stop)[''"]'
+  $Pattern = '[''"](?:providers:register|runner:starting|runner:stopping|task-loop:planned|worker:before-forced-stop|worker:process-exited)[''"]'
   $Text = [IO.File]::ReadAllText($RuntimePath)
   if ($Text -cmatch $Pattern) { return $true }
   $Dir = [IO.Path]::GetDirectoryName($RuntimePath)
@@ -26,6 +26,35 @@ function Test-HasCoordinatorLifecycleHook {
     }
   }
   return $false
+}
+
+function Invoke-WorkerProcessExitedHook {
+  param (
+    $CoordinatorPluginRuntime,
+    $Runtime,
+    $Storage,
+    [string]$WorkerInstanceId,
+    [string]$WorkerName,
+    [string]$TaskName,
+    [string]$Outcome
+  )
+
+  if ([string]::IsNullOrWhiteSpace($WorkerInstanceId)) { return }
+  $ExitContext = [ordered]@{
+    Storage          = $Storage
+    WorkerInstanceId = $WorkerInstanceId
+    WorkerName       = $WorkerName
+    TaskName         = $TaskName
+    Outcome          = $Outcome
+  }
+  if ($CoordinatorPluginRuntime) {
+    try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $CoordinatorPluginRuntime -Name 'worker:process-exited' -Context $ExitContext -Reverse }
+    catch { Write-Log "Worker process-exited coordinator plugin hook failed: $_" -Level Warning }
+  }
+  if ($Runtime) {
+    try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $Runtime -Name 'worker:process-exited' -Context $ExitContext -Reverse }
+    catch { Write-Log "Worker process-exited plugin hook failed: $_" -Level Warning }
+  }
 }
 
 function Invoke-DumplingsTaskLoop {
@@ -144,15 +173,63 @@ function Invoke-DumplingsTaskLoop {
 
     if ($HostContext['LoadedActivation'] -cne 'All') {
       $CoordinatorSeeds = [Collections.Generic.List[object]]::new()
+      $SynthesizedEntries = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+      $CoordinatorInstances = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
+      foreach ($InstEntry in $PluginPlan.Instances.GetEnumerator()) {
+        $CoordinatorInstances[$InstEntry.Key] = $InstEntry.Value
+      }
       foreach ($PlanEntry in $PluginPlan.Entries) {
-        if (($PlanEntry.Activation ?? 'Eager') -ceq 'Host' -or -not $PlanEntry.Runtime) { continue }
-        if (Test-HasCoordinatorLifecycleHook -RuntimePath $PlanEntry.Runtime) {
-          $CoordinatorSeeds.Add($PlanEntry)
+        if (($PlanEntry.Activation ?? 'Eager') -ceq 'Host') { continue }
+        if ($PlanEntry.Runtime) {
+          if (Test-HasCoordinatorLifecycleHook -RuntimePath $PlanEntry.Runtime) {
+            $CoordinatorSeeds.Add($PlanEntry)
+          }
+          continue
+        }
+        # In Process worker mode, dependency plugins that provide coordinator RPC handlers
+        # (such as Network.Http pulled via Network.GitHub) must still activate on the coordinator
+        # even when a custom preset omits an explicit row for them.
+        if ($EffectiveIsolation -eq 'Process' -and $PluginPlan.Catalog -and $PluginPlan.Catalog.Contains($PlanEntry.Id)) {
+          $CatPlugin = $PluginPlan.Catalog[$PlanEntry.Id]
+          if ($CatPlugin -and $CatPlugin.Runtime) {
+            $CandidateRuntime = [IO.Path]::GetFullPath((Join-Path $PlanEntry.Directory $CatPlugin.Runtime))
+            if ([IO.File]::Exists($CandidateRuntime) -and ([IO.File]::ReadAllText($CandidateRuntime) -cmatch 'Register-DumplingsCoordinatorRpcHandler')) {
+              $SynthEntry = [pscustomobject]@{
+                Id           = $PlanEntry.Id
+                Directory    = $PlanEntry.Directory
+                Metadata     = $PlanEntry.Metadata
+                Hooks        = $PlanEntry.Hooks
+                Activation   = $PlanEntry.Activation
+                Requires     = $PlanEntry.Requires
+                Initialize   = $PlanEntry.Initialize
+                Runtime      = $CandidateRuntime
+                TaskType     = $PlanEntry.TaskType
+                Modules      = $PlanEntry.Modules
+                Defaults     = $PlanEntry.Defaults
+                DefaultsData = $PlanEntry.DefaultsData
+                ConfigSchema = $PlanEntry.ConfigSchema
+              }
+              $SynthesizedEntries[$PlanEntry.Id] = $SynthEntry
+              $CoordinatorSeeds.Add($SynthEntry)
+              if (-not $CoordinatorInstances.Contains($PlanEntry.Id)) {
+                $CoordinatorInstances[$PlanEntry.Id] = [pscustomobject]@{
+                  Id     = $PlanEntry.Id
+                  Owner  = $PlanEntry.Id
+                  Config = [ordered]@{}
+                  Bind   = [ordered]@{}
+                  Group  = $null
+                  Origin = 'coordinator-dependency'
+                }
+              }
+            }
+          }
         }
       }
       if ($CoordinatorSeeds.Count -gt 0) {
         $EntryById = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
-        foreach ($PlanEntry in $PluginPlan.Entries) { $EntryById[$PlanEntry.Id] = $PlanEntry }
+        foreach ($PlanEntry in $PluginPlan.Entries) {
+          $EntryById[$PlanEntry.Id] = if ($SynthesizedEntries.ContainsKey($PlanEntry.Id)) { $SynthesizedEntries[$PlanEntry.Id] } else { $PlanEntry }
+        }
         $NeededIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         $Queue = [Collections.Generic.Queue[string]]::new()
         foreach ($Seed in $CoordinatorSeeds) {
@@ -165,7 +242,7 @@ function Invoke-DumplingsTaskLoop {
           }
         }
         $CoordinatorEntries = @(foreach ($PlanEntry in $PluginPlan.Entries) {
-            if ($NeededIds.Contains($PlanEntry.Id)) { $PlanEntry }
+            if ($NeededIds.Contains($PlanEntry.Id)) { $EntryById[$PlanEntry.Id] }
           })
         $CoordinatorPluginDirectories = @($CoordinatorEntries | ForEach-Object { [IO.Path]::TrimEndingDirectorySeparator($_.Directory) + [IO.Path]::DirectorySeparatorChar })
         $PathComparer = if ($IsWindows) { [StringComparer]::OrdinalIgnoreCase } else { [StringComparer]::Ordinal }
@@ -181,7 +258,7 @@ function Invoke-DumplingsTaskLoop {
           Directories   = @($CoordinatorEntries | ForEach-Object Directory)
           Rows          = $PluginPlan.Rows
           Groups        = $PluginPlan.Groups
-          Instances     = $PluginPlan.Instances
+          Instances     = $CoordinatorInstances
           Catalog       = $PluginPlan.Catalog
           RowIndex      = $PluginPlan.RowIndex
           TaskDefaults  = $PluginPlan.TaskDefaults
@@ -343,12 +420,14 @@ function Invoke-DumplingsTaskLoop {
             $DepMap | Export-Clixml -LiteralPath $DependencyExportsPath -Depth 16 -Force
           }
 
+          $WorkerInstanceId = [guid]::NewGuid().ToString('N')
           $StartInfo = [Diagnostics.ProcessStartInfo]::new()
           $StartInfo.FileName = $PwshExe
           $StartInfo.WorkingDirectory = $RootPath
           $StartInfo.UseShellExecute = $false
           $StartInfo.RedirectStandardOutput = $true
           $StartInfo.RedirectStandardError = $true
+          $StartInfo.Environment['DUMPLINGS_WORKER_INSTANCE_ID'] = $WorkerInstanceId
           $WorkerArgs = [Collections.Generic.List[string]]@('-NoProfile', '-NonInteractive', '-File', $ProcessWorkerPath, '-InitPath', $InitPath, '-TaskName', $NextTask, '-WorkerId', [string]$SlotId, '-ResultPath', $ResultPath)
           if ($DynamicTaskPath) {
             $WorkerArgs.Add('-DynamicTaskPath')
@@ -368,6 +447,7 @@ function Invoke-DumplingsTaskLoop {
           $ActiveProcesses.Add(@{
               SlotId                = $SlotId
               WorkerName            = $SlotName
+              WorkerInstanceId      = $WorkerInstanceId
               TaskName              = $NextTask
               Process               = $Proc
               StdOutTask            = $Proc.StandardOutput.ReadToEndAsync()
@@ -523,6 +603,7 @@ function Invoke-DumplingsTaskLoop {
               $null = $Scheduler.Complete($Entry.WorkerName, $Entry.TaskName, $Outcome)
               if ($Performance) { $Performance.Record('TaskExecution', $Entry.StartedAt) }
               if ($null -ne $TaskObservers) { $TaskObservers.NotifyComplete($Entry.TaskName, $Entry.WorkerName, $Outcome, $Entry.StartedAt) }
+              Invoke-WorkerProcessExitedHook -CoordinatorPluginRuntime $CoordinatorPluginRuntime -Runtime $Runtime -Storage $RunnerHookContext.Storage -WorkerInstanceId $Entry.WorkerInstanceId -WorkerName $Entry.WorkerName -TaskName $Entry.TaskName -Outcome $Outcome
               $FreeSlots.Enqueue($Entry.SlotId)
             }
             if ($PassThru -and $null -ne $Snapshot) { Write-Output -InputObject $Snapshot }
@@ -552,6 +633,7 @@ function Invoke-DumplingsTaskLoop {
               $Scheduler.FailWorker($Entry.WorkerName)
               if ($Performance) { $Performance.Record('TaskExecution', $Entry.StartedAt) }
               if ($null -ne $TaskObservers) { $TaskObservers.NotifyComplete($Entry.TaskName, $Entry.WorkerName, 'TimedOut', $Entry.StartedAt) }
+              Invoke-WorkerProcessExitedHook -CoordinatorPluginRuntime $CoordinatorPluginRuntime -Runtime $Runtime -Storage $RunnerHookContext.Storage -WorkerInstanceId $Entry.WorkerInstanceId -WorkerName $Entry.WorkerName -TaskName $Entry.TaskName -Outcome 'TimedOut'
               $FreeSlots.Enqueue($Entry.SlotId)
             }
           }
@@ -632,6 +714,8 @@ function Invoke-DumplingsTaskLoop {
           if ($Entry.ResultPath -and [IO.File]::Exists($Entry.ResultPath)) { try { [IO.File]::Delete($Entry.ResultPath) } catch { $null = $_ } }
           if ($Entry.DynamicTaskPath -and [IO.File]::Exists($Entry.DynamicTaskPath)) { try { [IO.File]::Delete($Entry.DynamicTaskPath) } catch { $null = $_ } }
           if ($Entry.DependencyExportsPath -and [IO.File]::Exists($Entry.DependencyExportsPath)) { try { [IO.File]::Delete($Entry.DependencyExportsPath) } catch { $null = $_ } }
+          $ExitStorage = if ($RunnerHookContext) { $RunnerHookContext.Storage } else { $Global:DumplingsStorage }
+          Invoke-WorkerProcessExitedHook -CoordinatorPluginRuntime $CoordinatorPluginRuntime -Runtime $Runtime -Storage $ExitStorage -WorkerInstanceId $Entry.WorkerInstanceId -WorkerName $Entry.WorkerName -TaskName $Entry.TaskName -Outcome 'Interrupted'
         }
       }
       $ActiveProcesses.Clear()
