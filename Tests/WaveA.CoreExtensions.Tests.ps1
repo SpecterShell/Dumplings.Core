@@ -101,7 +101,9 @@ Describe 'Cordis core:include bundle layers and slim Preset.yaml' {
       return
     }
     $Plan = PluginStore\Get-DumplingsPluginLoadPlan -Path $RootPreset
-    $Plan.IncludedFiles.Count | Should -Be 3
+    $Plan.IncludedFiles.Count | Should -Be 4
+    $Plan.Instances.Contains('Host.StatusReport') | Should -BeTrue
+    $Plan.Instances.Contains('winget-read-chain') | Should -BeTrue
     $Plan.Instances.Contains('Host.Telemetry') | Should -BeTrue
     $Plan.Instances['Host.Telemetry'].Config['Enabled'] | Should -BeTrue
     $Plan.Instances['Browser.Playwright'].Config['LeaseDurationSeconds'] | Should -Be 60
@@ -526,6 +528,53 @@ Set-Content -LiteralPath (Join-Path $Global:DumplingsOutput 'good-ok.txt') 'ok'
       ($Snapshots | Where-Object Name -EQ 'BadXml') | Should -BeNullOrEmpty
     } finally {
       Pop-Location
+    }
+  }
+
+  It 'preserves ISO-8601 timestamp strings verbatim across CoordinatorRpc without DateTime coercion' {
+    Import-Module (Join-Path $CoreRoot 'Libraries/CoordinatorRpc.psm1') -Force -ErrorAction Stop
+    $Broker = New-DumplingsCoordinatorRpcBroker
+    try {
+      $ReceivedVersion = $null
+      Register-DumplingsCoordinatorRpcHandler -Broker $Broker -Method 'test.echo' -Handler {
+        param($Params)
+        $script:CapturedIsoParam = $Params['Version']
+        return @{
+          EchoVersion = $Params['Version']
+          TypeName    = $Params['Version'].GetType().FullName
+        }
+      }
+      $IsoValue = '2026-12-15T08:00:00Z'
+      $CoreLibPath = Join-Path $CoreRoot 'Libraries/CoordinatorRpc.psm1'
+      $WorkerJob = Start-ThreadJob -ScriptBlock {
+        param ($LibPath, $Pipe, $Token, $Val)
+        Import-Module $LibPath -Force -ErrorAction Stop
+        Set-DumplingsCoordinatorRpcClient -PipeName $Pipe -AuthToken $Token
+        try {
+          Invoke-DumplingsCoordinatorRpc -Method 'test.echo' -Params @{ Version = $Val } -TimeoutMilliseconds 5000
+        } finally {
+          Clear-DumplingsCoordinatorRpcClient
+        }
+      } -ArgumentList $CoreLibPath, $Broker.PipeName, $Broker.AuthToken, $IsoValue
+      try {
+        $Deadline = [DateTime]::UtcNow.AddSeconds(10)
+        while ($WorkerJob.State -in 'NotStarted', 'Running' -and [DateTime]::UtcNow -lt $Deadline) {
+          $null = Invoke-DumplingsCoordinatorRpcDrain -Broker $Broker
+          Start-Sleep -Milliseconds 10
+        }
+        $WorkerJob.State | Should -BeExactly 'Completed'
+        $Resp = Receive-Job -Job $WorkerJob -ErrorAction Stop
+        $Resp['TypeName'] | Should -BeExactly 'System.String'
+        $Resp['EchoVersion'] | Should -BeOfType [string]
+        $Resp['EchoVersion'] | Should -BeExactly $IsoValue
+        $script:CapturedIsoParam | Should -BeOfType [string]
+        $script:CapturedIsoParam | Should -BeExactly $IsoValue
+      } finally {
+        Remove-Job -Job $WorkerJob -Force -ErrorAction SilentlyContinue
+      }
+    } finally {
+      Clear-DumplingsCoordinatorRpcClient
+      $Broker.Server.Dispose()
     }
   }
 }

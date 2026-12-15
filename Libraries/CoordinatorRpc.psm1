@@ -103,7 +103,7 @@ function Invoke-DumplingsCoordinatorRpcDrain {
         continue
       }
       $Params = if (-not [string]::IsNullOrWhiteSpace($Request.ParamsJson)) {
-        $Request.ParamsJson | ConvertFrom-Json -AsHashtable -Depth 32
+        $Request.ParamsJson | ConvertFrom-Json -AsHashtable -Depth 32 -DateKind String
       } else {
         @{}
       }
@@ -213,7 +213,7 @@ function Invoke-DumplingsCoordinatorRpc {
     $TimeoutMilliseconds
   )
   if ([string]::IsNullOrWhiteSpace($ResultJson)) { return $null }
-  return ($ResultJson | ConvertFrom-Json -AsHashtable -Depth 32)
+  return ($ResultJson | ConvertFrom-Json -AsHashtable -Depth 32 -DateKind String)
 }
 
 Export-ModuleMember -Function New-DumplingsCoordinatorRpcBroker, Register-DumplingsCoordinatorRpcHandler, Invoke-DumplingsCoordinatorRpcDrain, Set-DumplingsCoordinatorRpcClient, Clear-DumplingsCoordinatorRpcClient, Test-DumplingsCoordinatorRpc, Invoke-DumplingsCoordinatorRpc
