@@ -337,4 +337,61 @@ Add-DumplingsTask -Name 'Parent#BadLocalOnly' -Type 'LocalOnlyTask' -ScriptBlock
       Pop-Location
     }
   }
+
+  It 'arbitrates Request-DumplingsClaim across competing tasks and AllowOwner children in <Mode> (ThrottleLimit=<Workers>)' -ForEach @(
+    @{ Mode = 'ThreadJob'; Workers = 1 }
+    @{ Mode = 'ThreadJob'; Workers = 2 }
+    @{ Mode = 'Process'; Workers = 2 }
+  ) {
+    $Root = (New-Item -ItemType Directory -Path (Join-Path $TestDrive "claims-$Mode-$Workers") -Force).FullName
+    $Preset = New-DynamicTaskWorkspace -Root $Root
+
+    # Replace Parent with two competing tasks Alpha and Beta + a dynamic child spawned by the winner
+    Remove-Item -LiteralPath (Join-Path $Root 'Tasks/Parent') -Recurse -Force
+    foreach ($Name in 'Alpha', 'Beta') {
+      $Dir = (New-Item -ItemType Directory -Path (Join-Path $Root "Tasks/$Name") -Force).FullName
+      Set-Content -LiteralPath (Join-Path $Dir 'Config.yaml') "Type: DynTask`n"
+      Set-Content -LiteralPath (Join-Path $Dir 'Script.ps1') @'
+param($Context)
+$Claim = Request-DumplingsClaim -Namespace 'winget.destination' -Key 'shared-slot' -Owner $Context.Name
+$Context.CurrentState['Won'] = $Claim.Acquired
+$Context.CurrentState['ClaimOwner'] = $Claim.Owner
+if ($Claim.Acquired) {
+  Add-DumplingsTask -Name "$($Context.Name)#Child" -Type 'DynTask' -DependsOn @($Context.Name) -ScriptBlock {
+    param($Context)
+    $ChildClaim = Request-DumplingsClaim -Namespace 'winget.destination' -Key 'SHARED-SLOT' -Owner $Context.Name -AllowOwner @($Context.ParentTask)
+    $Context.CurrentState['ChildWon'] = $ChildClaim.Acquired
+    $Context.CurrentState['ChildOwner'] = $ChildClaim.Owner
+  }
+}
+'@
+    }
+
+    Push-Location -LiteralPath $Root
+    try {
+      $Snapshots = @(Start-DumplingsHost -PresetPath $Preset -PassThru -FallbackEntrypoint {
+          param($HostContext, $ArgsMap)
+          TaskLoop\Invoke-DumplingsTaskLoop -HostContext $HostContext -Path (Join-Path $HostContext.RootPath 'Tasks') -ThrottleLimit $Workers -WorkerIsolation $Mode -PassThru
+        })
+      $Alpha = $Snapshots | Where-Object Name -EQ 'Alpha'
+      $Beta = $Snapshots | Where-Object Name -EQ 'Beta'
+      $Alpha.InvocationSucceeded | Should -BeTrue
+      $Beta.InvocationSucceeded | Should -BeTrue
+
+      $Winners = @($Alpha, $Beta | Where-Object { $_.CurrentState.Won })
+      $Losers = @($Alpha, $Beta | Where-Object { -not $_.CurrentState.Won })
+      $Winners.Count | Should -Be 1
+      $Losers.Count | Should -Be 1
+      $WinnerName = $Winners[0].Name
+      $Losers[0].CurrentState.ClaimOwner | Should -BeExactly $WinnerName
+
+      $Child = $Snapshots | Where-Object Name -EQ "$WinnerName#Child"
+      $Child | Should -Not -BeNullOrEmpty
+      $Child.InvocationSucceeded | Should -BeTrue
+      $Child.CurrentState.ChildWon | Should -BeTrue
+      $Child.CurrentState.ChildOwner | Should -BeExactly $WinnerName
+    } finally {
+      Pop-Location
+    }
+  }
 }

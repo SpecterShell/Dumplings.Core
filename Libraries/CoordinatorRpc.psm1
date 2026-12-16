@@ -16,10 +16,14 @@ function New-DumplingsCoordinatorRpcBroker {
   #>
   [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Creates a run-scoped IPC broker object.')]
   [CmdletBinding()]
-  param ()
+  param (
+    [Collections.Concurrent.ConcurrentDictionary[string, Collections.Concurrent.ConcurrentDictionary[string, string]]]$ClaimNamespaces
+  )
 
   $Handlers = [Collections.Generic.Dictionary[string, scriptblock]]::new([StringComparer]::Ordinal)
-  $ClaimNamespaces = [Collections.Concurrent.ConcurrentDictionary[string, Collections.Concurrent.ConcurrentDictionary[string, string]]]::new([StringComparer]::Ordinal)
+  if ($null -eq $ClaimNamespaces) {
+    $ClaimNamespaces = [Collections.Concurrent.ConcurrentDictionary[string, Collections.Concurrent.ConcurrentDictionary[string, string]]]::new([StringComparer]::Ordinal)
+  }
   $Handlers['core.claim.acquire'] = {
     param($Params)
     $Namespace = [string]$Params['Namespace']

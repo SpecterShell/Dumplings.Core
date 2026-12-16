@@ -171,6 +171,7 @@ function Start-DumplingsHost {
 
     $ModulePath = Join-Path $Global:DumplingsRoot 'Modules'
     $Global:DumplingsStorage = [hashtable]::Synchronized(@{})
+    $Global:DumplingsStorage['__DumplingsCoordinatorClaims'] = [Collections.Concurrent.ConcurrentDictionary[string, Collections.Concurrent.ConcurrentDictionary[string, string]]]::new([StringComparer]::Ordinal)
 
     $HostScope = [Dumplings.Core.ResourceScope]::new('host')
     $Registry = [Dumplings.Core.ProviderRegistry]::new()

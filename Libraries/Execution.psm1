@@ -362,4 +362,87 @@ function Get-DumplingsTaskExport {
   return $AllCopy
 }
 
-Export-ModuleMember -Function Initialize-DumplingsYamlFast, Read-DumplingsYamlDocument, New-DumplingsTaskScheduler, New-DumplingsPerformanceRecorder, New-DumplingsTaskObserverRegistry, Export-DumplingsPerformance, Copy-DumplingsTaskConfiguration, Copy-DumplingsDetachedPayload, Add-DumplingsTask, Publish-DumplingsTaskExport, Get-DumplingsTaskExport
+function Request-DumplingsClaim {
+  <#
+  .SYNOPSIS
+    Atomically acquire a run-scoped exclusive claim across Inline, ThreadJob, and Process workers.
+  .DESCRIPTION
+    Namespace comparison is ordinal, Key comparison is case-insensitive, and Owner comparison is
+    case-sensitive. Re-acquiring an existing claim succeeds when the caller is the existing owner
+    or when the existing owner is listed in -AllowOwner (for example, a scheduler-proven dynamic
+    child reusing its parent task's claim).
+  .PARAMETER Namespace
+    Ordinal claim namespace (e.g., 'winget.destination' or 'task.mozilla').
+  .PARAMETER Key
+    Case-insensitive claim key within the namespace.
+  .PARAMETER Owner
+    Case-sensitive owner identifier (typically the task name).
+  .PARAMETER AllowOwner
+    Optional additional owner names whose existing ownership satisfies the claim.
+  .OUTPUTS
+    Hashtable with Acquired ([bool]) and Owner ([string]).
+  #>
+  [CmdletBinding()]
+  [OutputType([hashtable])]
+  param (
+    [Parameter(Mandatory)][ValidateNotNullOrWhiteSpace()][string]$Namespace,
+    [Parameter(Mandatory)][ValidateNotNullOrWhiteSpace()][string]$Key,
+    [Parameter(Mandatory)][ValidateNotNullOrWhiteSpace()][string]$Owner,
+    [AllowEmptyCollection()][string[]]$AllowOwner = @()
+  )
+
+  $FilteredAllow = [string[]]@($AllowOwner | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+  if ((Get-Command -Name 'Test-DumplingsCoordinatorRpc' -ErrorAction Ignore) -and (Test-DumplingsCoordinatorRpc)) {
+    $RpcResult = Invoke-DumplingsCoordinatorRpc -Method 'core.claim.acquire' -Params @{
+      Namespace  = $Namespace
+      Key        = $Key
+      Owner      = $Owner
+      AllowOwner = $FilteredAllow
+    }
+    return @{
+      Acquired = [bool]$RpcResult['Acquired']
+      Owner    = [string]$RpcResult['Owner']
+    }
+  }
+
+  $ClaimNamespaces = $null
+  $Session = Get-Variable -Name DumplingsSessionStorage -Scope Global -ValueOnly -ErrorAction Ignore
+  if ($Session -is [Collections.IDictionary] -and $Session.Contains('ClaimNamespaces')) {
+    $ClaimNamespaces = $Session['ClaimNamespaces']
+  }
+  if ($null -eq $ClaimNamespaces) {
+    $Storage = Get-Variable -Name DumplingsStorage -Scope Global -ValueOnly -ErrorAction Ignore
+    if ($Storage -is [Collections.IDictionary]) {
+      $SyncRoot = $Storage.SyncRoot
+      if ($null -ne $SyncRoot) { [Threading.Monitor]::Enter($SyncRoot) }
+      try {
+        if (-not $Storage.Contains('__DumplingsCoordinatorClaims') -or $null -eq $Storage['__DumplingsCoordinatorClaims']) {
+          $Storage['__DumplingsCoordinatorClaims'] = [Collections.Concurrent.ConcurrentDictionary[string, Collections.Concurrent.ConcurrentDictionary[string, string]]]::new([StringComparer]::Ordinal)
+        }
+        $ClaimNamespaces = $Storage['__DumplingsCoordinatorClaims']
+      } finally {
+        if ($null -ne $SyncRoot) { [Threading.Monitor]::Exit($SyncRoot) }
+      }
+    }
+  }
+  if ($ClaimNamespaces -isnot [Collections.Concurrent.ConcurrentDictionary[string, Collections.Concurrent.ConcurrentDictionary[string, string]]]) {
+    throw 'The runner-wide claim registry is unavailable.'
+  }
+
+  $Table = $ClaimNamespaces.GetOrAdd(
+    $Namespace,
+    [Func[string, Collections.Concurrent.ConcurrentDictionary[string, string]]] {
+      param($ns)
+      [Collections.Concurrent.ConcurrentDictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)
+    }
+  )
+  [string]$ExistingOwner = $null
+  if ($Table.TryAdd($Key, $Owner)) {
+    return @{ Acquired = $true; Owner = $Owner }
+  }
+  $null = $Table.TryGetValue($Key, [ref]$ExistingOwner)
+  $Allowed = ($ExistingOwner -ceq $Owner) -or (@($FilteredAllow | Where-Object { $ExistingOwner -ceq $_ }).Count -gt 0)
+  return @{ Acquired = $Allowed; Owner = $ExistingOwner }
+}
+
+Export-ModuleMember -Function Initialize-DumplingsYamlFast, Read-DumplingsYamlDocument, New-DumplingsTaskScheduler, New-DumplingsPerformanceRecorder, New-DumplingsTaskObserverRegistry, Export-DumplingsPerformance, Copy-DumplingsTaskConfiguration, Copy-DumplingsDetachedPayload, Add-DumplingsTask, Publish-DumplingsTaskExport, Get-DumplingsTaskExport, Request-DumplingsClaim

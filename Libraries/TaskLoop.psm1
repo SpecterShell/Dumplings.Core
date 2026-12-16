@@ -273,8 +273,18 @@ function Invoke-DumplingsTaskLoop {
       }
     }
 
+    $ClaimNamespaces = if ($HostContext -and $HostContext.Storage -is [Collections.IDictionary] -and
+      $HostContext.Storage['__DumplingsCoordinatorClaims'] -is [Collections.Concurrent.ConcurrentDictionary[string, Collections.Concurrent.ConcurrentDictionary[string, string]]]) {
+      $HostContext.Storage['__DumplingsCoordinatorClaims']
+    } else {
+      $NewClaims = [Collections.Concurrent.ConcurrentDictionary[string, Collections.Concurrent.ConcurrentDictionary[string, string]]]::new([StringComparer]::Ordinal)
+      if ($HostContext -and $HostContext.Storage -is [Collections.IDictionary]) {
+        $HostContext.Storage['__DumplingsCoordinatorClaims'] = $NewClaims
+      }
+      $NewClaims
+    }
     if ($EffectiveIsolation -eq 'Process') {
-      $CoordinatorRpcBroker = CoordinatorRpc\New-DumplingsCoordinatorRpcBroker
+      $CoordinatorRpcBroker = CoordinatorRpc\New-DumplingsCoordinatorRpcBroker -ClaimNamespaces $ClaimNamespaces
     }
 
     $IsInlineWorker = $ThrottleLimit -eq 1 -and $EffectiveIsolation -eq 'ThreadJob'
@@ -287,6 +297,7 @@ function Invoke-DumplingsTaskLoop {
       Secret                   = $HostContext.Secret
       DefaultParameterValues   = $HostContext.DefaultParameterValues
       Storage                  = $HostContext.Storage
+      ClaimNamespaces          = $ClaimNamespaces
       TaskExports              = $TaskExports
       CachePath                = $CachePath
       OutputPath               = $OutputPath
@@ -307,6 +318,7 @@ function Invoke-DumplingsTaskLoop {
       ModulePath      = $ModulePath
       Preference      = $HostContext.Preference
       Storage         = $HostContext.Storage
+      ClaimNamespaces = $ClaimNamespaces
       CachePath       = $CachePath
       OutputPath      = $OutputPath
       IsParallel      = $Context.IsParallel

@@ -21,7 +21,12 @@ $Global:DumplingsRoot = $Context.RootPath
 $Global:DumplingsPreference = $Context.Preference
 $Global:DumplingsSecret = $Context.Secret
 $Global:DumplingsStorage = $Context.Storage
-$Global:DumplingsSessionStorage = [ordered]@{}
+$PreviousSessionStorageVar = Get-Variable -Name DumplingsSessionStorage -Scope Global -ErrorAction Ignore
+$HasPreviousSessionStorage = $null -ne $PreviousSessionStorageVar
+$PreviousSessionStorageValue = if ($HasPreviousSessionStorage) { $PreviousSessionStorageVar.Value } else { $null }
+$Global:DumplingsSessionStorage = [ordered]@{
+  ClaimNamespaces = if ($Context.Contains('ClaimNamespaces')) { $Context.ClaimNamespaces } else { $null }
+}
 $Global:DumplingsDefaultParameterValues = $Context.DefaultParameterValues
 $Global:DumplingsCache = $Context.CachePath
 $Global:DumplingsOutput = $Context.OutputPath
@@ -344,6 +349,11 @@ try {
       }
     }
   } finally {
+    if ($HasPreviousSessionStorage) {
+      $Global:DumplingsSessionStorage = $PreviousSessionStorageValue
+    } else {
+      Remove-Variable -Name DumplingsSessionStorage -Scope Global -ErrorAction Ignore
+    }
     if ($PluginDirectories.Count) {
       $comparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
       $remaining = @(foreach ($Module in (Get-Module)) {

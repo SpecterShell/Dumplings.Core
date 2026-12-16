@@ -354,3 +354,44 @@ Describe 'Execution context and measurement contracts' {
     $Scheduler.CompletedCount | Should -Be $Scheduler.Count
   }
 }
+
+Describe 'Run-scoped exclusive claims via Request-DumplingsClaim' {
+  It 'enforces ordinal namespaces, case-insensitive keys, case-sensitive owners, and AllowOwner inheritance' {
+    $PrevSession = Get-Variable -Name DumplingsSessionStorage -Scope Global -ValueOnly -ErrorAction Ignore
+    $ClaimNamespaces = [Collections.Concurrent.ConcurrentDictionary[string, Collections.Concurrent.ConcurrentDictionary[string, string]]]::new([StringComparer]::Ordinal)
+    $Global:DumplingsSessionStorage = [ordered]@{ ClaimNamespaces = $ClaimNamespaces }
+    try {
+      $First = Request-DumplingsClaim -Namespace 'task.mozilla' -Key 'Write-Slot' -Owner 'Mozilla.Firefox'
+      $First.Acquired | Should -BeTrue
+      $First.Owner | Should -BeExactly 'Mozilla.Firefox'
+
+      # Same owner re-acquires idempotently regardless of key case
+      $Reacquire = Request-DumplingsClaim -Namespace 'task.mozilla' -Key 'write-slot' -Owner 'Mozilla.Firefox'
+      $Reacquire.Acquired | Should -BeTrue
+      $Reacquire.Owner | Should -BeExactly 'Mozilla.Firefox'
+
+      # Competing owner is denied and observes existing owner
+      $Denied = Request-DumplingsClaim -Namespace 'task.mozilla' -Key 'WRITE-SLOT' -Owner 'Mozilla.Thunderbird'
+      $Denied.Acquired | Should -BeFalse
+      $Denied.Owner | Should -BeExactly 'Mozilla.Firefox'
+
+      # Owner comparison is case-sensitive
+      $CaseOwner = Request-DumplingsClaim -Namespace 'task.mozilla' -Key 'write-slot' -Owner 'mozilla.firefox'
+      $CaseOwner.Acquired | Should -BeFalse
+      $CaseOwner.Owner | Should -BeExactly 'Mozilla.Firefox'
+
+      # Dynamic child reusing parent claim via AllowOwner succeeds and returns existing owner
+      $Child = Request-DumplingsClaim -Namespace 'task.mozilla' -Key 'write-slot' -Owner 'Mozilla.Firefox#archive-1' -AllowOwner @('Mozilla.Firefox')
+      $Child.Acquired | Should -BeTrue
+      $Child.Owner | Should -BeExactly 'Mozilla.Firefox'
+
+      # Namespace comparison is ordinal (distinct case = distinct namespace)
+      $OtherNs = Request-DumplingsClaim -Namespace 'Task.Mozilla' -Key 'write-slot' -Owner 'Mozilla.Thunderbird'
+      $OtherNs.Acquired | Should -BeTrue
+      $OtherNs.Owner | Should -BeExactly 'Mozilla.Thunderbird'
+    } finally {
+      if ($null -ne $PrevSession) { $Global:DumplingsSessionStorage = $PrevSession }
+      else { Remove-Variable -Name DumplingsSessionStorage -Scope Global -ErrorAction Ignore }
+    }
+  }
+}
