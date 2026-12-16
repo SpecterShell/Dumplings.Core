@@ -3,7 +3,7 @@
 
 BeforeAll {
   Import-Module powershell-yaml -ErrorAction Stop
-  foreach ($Name in 'PluginLayout', 'PluginStore', 'ModuleHooks') {
+  foreach ($Name in 'PluginLayout', 'PluginStore') {
     Import-Module (Join-Path $PSScriptRoot "../Libraries/$Name.psm1") -ErrorAction Stop
   }
 
@@ -94,7 +94,6 @@ Describe 'Canonical plugin descriptor metadata' {
       Runtime      = "'Runtime.ps1'"
       Defaults     = "'Defaults.psd1'"
       ConfigSchema = "'Config.schema.json'"
-      Hooks        = "@('RunnerStarting', 'WorkerStopping')"
     }
 
     $Descriptor = Read-DumplingsPluginDescriptor -Path (Join-Path $Owner 'Plugin.psd1')
@@ -110,12 +109,12 @@ Describe 'Canonical plugin descriptor metadata' {
     $Descriptor.Runtime | Should -BeExactly 'Runtime.ps1'
     $Descriptor.Defaults | Should -BeExactly 'Defaults.psd1'
     $Descriptor.ConfigSchema | Should -BeExactly 'Config.schema.json'
-    $Descriptor.Hooks | Should -BeExactly @('RunnerStarting', 'WorkerStopping')
   }
 
   It 'rejects <Case>' -ForEach @(
     @{ Case = 'a field with incorrect casing'; Omit = @('Id'); Fields = @{ id = "'DescriptorFixture'" } }
     @{ Case = 'an unknown field'; Omit = @(); Fields = @{ Unexpected = '$true' } }
+    @{ Case = 'the retired legacy Hooks field'; Omit = @(); Fields = @{ Hooks = "@('RunnerStarting')" } }
     @{ Case = 'a missing required field'; Omit = @('Modules'); Fields = @{} }
     @{ Case = 'an ID with incorrect casing'; Omit = @(); Fields = @{ Id = "'descriptorfixture'" } }
     @{ Case = 'an invalid package version'; Omit = @(); Fields = @{ Version = "'not-a-version'" } }
@@ -124,8 +123,6 @@ Describe 'Canonical plugin descriptor metadata' {
     @{ Case = 'a scalar module path'; Omit = @(); Fields = @{ Modules = "'Fixture.psm1'" } }
     @{ Case = 'a non-module entry'; Omit = @(); Fields = @{ Modules = "@('Fixture.ps1')" } }
     @{ Case = 'a noncanonical runtime filename'; Omit = @(); Fields = @{ Runtime = "'runtime.ps1'" } }
-    @{ Case = 'an unknown hook phase'; Omit = @(); Fields = @{ Hooks = "@('AfterInstall')" } }
-    @{ Case = 'a hook phase with incorrect casing'; Omit = @(); Fields = @{ Hooks = "@('beforeTask')" } }
   ) {
     $Owner = New-DescriptorFixture $Store DescriptorFixture -Omit $Omit -Fields $Fields
     { Read-DumplingsPluginDescriptor -Path (Join-Path $Owner 'Plugin.psd1') } | Should -Throw '*Plugin.psd1*'
@@ -156,13 +153,11 @@ Describe 'Canonical plugin store planning' {
       Modules      = "@('Second.psm1', 'First.psm1')"
       Initialize   = "'Initialize.ps1'"
       Runtime      = "'Runtime.ps1'"
-      Hooks        = "@('RunnerStarting')"
     } -Files @{
-      'Second.psm1'              = 'throw "Planning must not import a module"'
-      'First.psm1'               = 'throw "Planning must not import a module"'
-      'Initialize.ps1'           = 'throw "Planning must not run initialization"'
-      'Runtime.ps1'              = 'throw "Planning must not run a factory"'
-      'Hooks/RunnerStarting.ps1' = 'throw "Planning must not run a hook"'
+      'Second.psm1'    = 'throw "Planning must not import a module"'
+      'First.psm1'     = 'throw "Planning must not import a module"'
+      'Initialize.ps1' = 'throw "Planning must not run initialization"'
+      'Runtime.ps1'    = 'throw "Planning must not run a factory"'
     }
     $null = New-DescriptorFixture $Store DescriptorUnselected -Fields @{ Modules = "@('Missing.psm1')" }
     Set-Content -LiteralPath $Preset $StoreRow, '- { name: DescriptorFixture }'
@@ -182,23 +177,20 @@ Describe 'Canonical plugin store planning' {
     @{ Missing = 'Runtime.ps1' }
     @{ Missing = 'Defaults.psd1' }
     @{ Missing = 'Config.schema.json' }
-    @{ Missing = 'Hooks/RunnerStarting.ps1' }
     @{ Missing = 'README.md' }
     @{ Missing = 'LICENSE' }
   ) {
     $Files = @{
-      'Owned.psm1'               = 'throw "Planning must not import a module"'
-      'Initialize.ps1'           = 'throw "Planning must not run initialization"'
-      'Runtime.ps1'              = 'throw "Planning must not run a factory"'
-      'Defaults.psd1'            = '@{}'
-      'Config.schema.json'       = '{"type":"object"}'
-      'Hooks/RunnerStarting.ps1' = 'throw "Planning must not run hooks"'
+      'Owned.psm1'         = 'throw "Planning must not import a module"'
+      'Initialize.ps1'     = 'throw "Planning must not run initialization"'
+      'Runtime.ps1'        = 'throw "Planning must not run a factory"'
+      'Defaults.psd1'      = '@{}'
+      'Config.schema.json' = '{"type":"object"}'
     }
     $Files[$Missing] = $null
     $null = New-DescriptorFixture $Store DescriptorFixture -Fields @{
       Modules = "@('Owned.psm1')"; Initialize = "'Initialize.ps1'"; Runtime = "'Runtime.ps1'"
       Defaults = "'Defaults.psd1'"; ConfigSchema = "'Config.schema.json'"
-      Hooks = "@('RunnerStarting')"
     } -Files $Files
     Set-Content -LiteralPath $Preset $StoreRow, '- { name: DescriptorFixture }'
 
@@ -248,17 +240,6 @@ Describe 'Canonical plugin store planning' {
     } finally {
       Get-Module DescriptorFirst, DescriptorSecond | Remove-Module
     }
-  }
-
-  It 'plans only declared canonical hooks even if an undeclared phase file exists' {
-    $Owner = New-DescriptorFixture $Store DescriptorFixture -Fields @{ Hooks = "@('RunnerStarting')" } -Files @{
-      'Hooks/RunnerStarting.ps1' = 'throw "Planning must not run hooks"'
-      'Hooks/BeforeTask.ps1'     = 'throw "Undeclared hooks must not run"'
-    }
-
-    $Plan = Get-DumplingsModuleHookPlan -ModuleDirectory $Owner
-    $Plan.Hooks['RunnerStarting'] | Should -BeExactly (Join-Path $Owner 'Hooks/RunnerStarting.ps1')
-    $Plan.Hooks['BeforeTask'] | Should -BeNullOrEmpty
   }
 
   It 'loads an unchanged relocated plugin from a direct store and keeps normal PowerShell discovery' {

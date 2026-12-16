@@ -333,12 +333,27 @@ Export-ModuleMember -Function Invoke-LazyHeavyParser
   }
 
   It 'attaches worker PluginRuntime to WorkerHookContext.Scope so forced cleanup disposes worker runtime resources' {
+    $null = New-CordisFixturePlugin -Store $Store -Id 'Host.Observer' -Fields @{
+      Activation = "'Host'"
+      Runtime    = "'Runtime.ps1'"
+    } -Files @{
+      'Runtime.ps1' = @'
+@{
+  Apply = {
+    param($Context)
+    $Context.On('runner:stopping', {
+      param($EventContext)
+      $EventContext.Storage['StreamOpenAtRunnerStopping'] = $EventContext.Storage['WorkerStream'].CanRead
+    })
+  }
+}
+'@
+    }
     $null = New-CordisFixturePlugin -Store $Store -Id 'Worker.Resource' -Fields @{
       Runtime    = "'Runtime.ps1'"
       Initialize = "'Initialize.ps1'"
-      Hooks      = "@('WorkerStarting', 'RunnerStopping')"
     } -Files @{
-      'Runtime.ps1'              = @'
+      'Runtime.ps1'    = @'
 @{
   Provides = @('worker.stream')
   Apply = {
@@ -347,11 +362,17 @@ Export-ModuleMember -Function Invoke-LazyHeavyParser
     $Context.Scope.Own($Stream)
     $Global:DumplingsStorage['WorkerStream'] = $Stream
     $Context.Provide('worker.stream', $Stream)
+    $Context.On('worker:starting', {
+      param($EventContext)
+      if ($null -eq $EventContext.PluginRuntime) { throw 'WorkerHookContext.PluginRuntime was not populated.' }
+      if ([object]::ReferenceEquals($EventContext.PluginRuntime.Scope, $EventContext.Scope)) { throw 'PluginRuntime must own a child scope of WorkerHookContext.Scope.' }
+      $EventContext.Storage['StreamOpenInWorker'] = $EventContext.PluginRegistry.Resolve('worker.stream', 'res').CanRead
+    })
   }
 }
 '@
-      'Initialize.ps1'           = @'
-Register-DumplingsTaskProvider -Name ScopeCheckTask -Create {
+      'Initialize.ps1' = @'
+Register-DumplingsTaskProvider -Name ScopeCheckTask -IfActive -Create {
   param($Properties)
   [pscustomobject]@{
     Name = $Properties.Name; Path = $Properties.Path; Config = $Properties.Config
@@ -361,22 +382,13 @@ Register-DumplingsTaskProvider -Name ScopeCheckTask -Create {
   }
 }
 '@
-      'Hooks/WorkerStarting.ps1' = @'
-param($Context)
-if ($null -eq $Context.PluginRuntime) { throw 'WorkerHookContext.PluginRuntime was not populated.' }
-if ([object]::ReferenceEquals($Context.PluginRuntime.Scope, $Context.Scope)) { throw 'PluginRuntime must own a child scope of WorkerHookContext.Scope.' }
-$Context.Storage['StreamOpenInWorker'] = $Context.PluginRegistry.Resolve('worker.stream', 'res').CanRead
-'@
-      'Hooks/RunnerStopping.ps1' = @'
-param($Context)
-$Context.Storage['StreamOpenAtRunnerStopping'] = $Context.Storage['WorkerStream'].CanRead
-'@
     }
     $TaskDir = New-Item -ItemType Directory -Path (Join-Path $Root 'Tasks/Check') -Force
     Set-Content -LiteralPath (Join-Path $TaskDir.FullName 'Config.yaml') 'Type: ScopeCheckTask'
     Set-Content -LiteralPath (Join-Path $TaskDir.FullName 'Script.ps1') 'param($Context); $Context.CurrentState.Ok = $true'
     Set-Content -LiteralPath (Join-Path $Root 'Preset.yaml') @'
 - { id: store, name: 'core:plugin-store', config: { path: Store } }
+- { id: obs, name: Host.Observer }
 - { id: res, name: Worker.Resource }
 '@
     $Cmd = @"

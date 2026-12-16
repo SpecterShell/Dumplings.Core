@@ -132,15 +132,6 @@ Register-DumplingsTaskProvider -Name SimpleTask -Create {
 '@
     }
 
-    $null = New-LifecyclePlugin -Store $Store -Id 'Legacy.HookOnly' -Fields @{
-      Hooks = "@('BeforeTask')"
-    } -Files @{
-      'Hooks/BeforeTask.ps1' = @'
-param($Context)
-$Context.Storage['Trace'].Add("legacy:BeforeTask:$($Context.TaskName)")
-'@
-    }
-
     $TaskDir = (New-Item -ItemType Directory -Path (Join-Path $Root 'Tasks/Demo')).FullName
     Set-Content -LiteralPath (Join-Path $TaskDir 'Config.yaml') @'
 Type: SimpleTask
@@ -158,7 +149,6 @@ $Context.CurrentState.SourceValue = $Val
 - { id: store, name: 'core:plugin-store', config: { path: Store } }
 - { id: coord, name: Host.CoordinatorHooks }
 - { id: worker, name: Worker.LifecycleHooks }
-- { id: legacy, name: Legacy.HookOnly }
 '@
 
     Push-Location -LiteralPath $Root
@@ -173,13 +163,12 @@ $Context.CurrentState.SourceValue = $Val
       $Snapshots[0].InvocationSucceeded | Should -BeTrue
       $Snapshots[0].CurrentState.SourceValue | Should -BeExactly 'from-cordis-service:v1'
 
-      # Each Cordis event and legacy hook executed exactly once in deterministic lifecycle order.
+      # Each Cordis event executed exactly once in deterministic lifecycle order.
       $Trace.ToArray() | Should -BeExactly @(
         'runner:starting:hasReg=True'
         'task-loop:planned:from-cordis-service:v1'
         'worker:starting:DumplingsWok0'
         'task:before:Demo'
-        'legacy:BeforeTask:Demo'
         'script:from-cordis-service:v1'
         'task:after:Demo:err=False'
         'task:completed:Demo:Succeeded'

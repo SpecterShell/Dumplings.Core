@@ -51,9 +51,25 @@ Describe 'Task-scoped plugin presets' {
 }
 '@
     New-TestTaskPresetOwner 'Reader' '' $Reader
-    New-TestTaskPresetOwner 'Local.Reader' "Hooks = @('BeforeTask')" $Reader
-    $Hooks = New-Item -ItemType Directory -Path (Join-Path $Root 'Modules/Local.Reader/Hooks')
-    Set-Content (Join-Path $Hooks 'BeforeTask.ps1') 'param($Context) $Context.Task.Config.LocalHook = $true'
+    $LocalReader = @'
+@{
+  Provides = 'fixture.publication'
+  Apply = {
+    param($Context, $Config)
+    $Stream = [IO.MemoryStream]::new()
+    $Context.Scope.Own($Stream)
+    $Context.Provide('fixture.publication', @{
+      Label = $Config.Label
+      OriginalDirectory = $Context.GetConfigDirectory('/Nested/Path')
+      OverrideDirectory = $Context.GetConfigDirectory('/Nested/Override')
+      Stream = $Stream
+    })
+    $Context.On('task:before', { param($EventContext) $EventContext.Task.Config.LocalHook = $true })
+    if ($Config['Fail']) { throw 'fixture activation failure' }
+  }
+}
+'@
+    New-TestTaskPresetOwner 'Local.Reader' '' $LocalReader
     New-TestTaskPresetOwner 'Task.Example' "TaskType = 'ExampleTask'; Initialize = 'Initialize.ps1'" @'
 @{ Requires = @{ publish = @{ Capability = 'fixture.publication'; Multiple = $true; Optional = $true } } }
 '@ @'
@@ -190,5 +206,76 @@ if (Get-Command Register-DumplingsTaskProvider -ListImported -ErrorAction Ignore
       try { $Local.GetServices('Task.Example').ContainsKey('publish') | Should -BeFalse }
       finally { $Local.Dispose() }
     } finally { $Scope.Dispose(); $Loaded.Runtime.Dispose() }
+  }
+
+  It 'rejects a flat task whose TaskType exists in the catalog without an enabled root template' {
+    $NoDefaultPreset = Join-Path $Root 'NoDefault.yaml'
+    Set-Content $NoDefaultPreset @'
+- { name: 'core:plugin-store', id: trusted, config: { path: Modules } }
+- { name: Reader, id: shared, config: { Label: shared } }
+'@
+    $null = New-TestScopedTask 'Scoped' '- { id: Task.Example, name: Task.Example, bind: { publish: [shared] } }'
+    $null = New-TestScopedTask 'Flat' 'Type: ExampleTask'
+    $Plan = Get-DumplingsPluginLoadPlan $NoDefaultPreset
+    { Resolve-DumplingsTaskDependency -TaskDirectory (Join-Path $Root 'Tasks') -TaskName @('Scoped', 'Flat') -PluginPlan $Plan } |
+      Should -Throw '*not enabled in the root preset''s task defaults*'
+  }
+
+  It 'runs task-provider Apply hooks exactly once across flat, scoped, ThreadJob, and ProcessWorker runs' {
+    New-TestTaskPresetOwner 'Task.Lifecycle' "TaskType = 'LifecycleTask'; Initialize = 'Initialize.ps1'" @'
+@{
+  Requires = @{ publish = @{ Capability = 'fixture.publication'; Multiple = $true; Optional = $true } }
+  Apply    = {
+    param($Context, $Config)
+    $Context.On('task:before', {
+      param($EventContext)
+      Add-Content -LiteralPath (Join-Path $EventContext.Task.Path 'hooks.txt') 'task:before'
+    })
+    $Context.On('task:after', {
+      param($EventContext)
+      Add-Content -LiteralPath (Join-Path $EventContext.Task.Path 'hooks.txt') "task:after:$($null -ne $EventContext.InvocationError)"
+    })
+  }
+}
+'@ @'
+if (Get-Command Register-DumplingsTaskProvider -ErrorAction Ignore) {
+  Register-DumplingsTaskProvider -Name LifecycleTask -Create {
+    param($Properties)
+    @{
+      Name = $Properties.Name; Path = $Properties.Path
+      Config = $Properties.Config; ScriptPath = Join-Path $Properties.Path 'Script.ps1'
+      InvocationSucceeded = $false; InvocationSkipped = $false
+      Services = $Properties.Services; TaskPreset = $Properties.TaskPreset
+    }
+  }
+}
+'@
+    $LifecyclePreset = Join-Path $Root 'Lifecycle.yaml'
+    Set-Content $LifecyclePreset @'
+- { name: 'core:plugin-store', id: trusted, config: { path: Modules } }
+- { name: Reader, id: shared, config: { Label: shared } }
+- { name: Task.Lifecycle, bind: { publish: [shared] } }
+'@
+    foreach ($Spec in @(
+        @{ Name = 'FlatOk'; Config = 'Type: LifecycleTask'; Script = 'param($Context)' }
+        @{ Name = 'ScopedFail'; Config = '- { id: Task.Lifecycle, bind: { publish: [shared] } }'; Script = 'param($Context); throw "boom"' }
+      )) {
+      $Dir = New-Item -ItemType Directory -Path (Join-Path $Root "Tasks/$($Spec.Name)") -Force
+      Set-Content -LiteralPath (Join-Path $Dir 'Config.yaml') $Spec.Config
+      Set-Content -LiteralPath (Join-Path $Dir 'Script.ps1') $Spec.Script
+    }
+
+    foreach ($Isolation in 'ThreadJob', 'Process') {
+      foreach ($TaskName in 'FlatOk', 'ScopedFail') {
+        $LogFile = Join-Path $Root "Tasks/$TaskName/hooks.txt"
+        if (Test-Path -LiteralPath $LogFile) { Remove-Item -LiteralPath $LogFile -Force }
+      }
+      $Command = "Set-Location -LiteralPath '$($Root.Replace("'", "''"))'; " +
+        "& '$(Join-Path $CoreRoot 'Index.ps1')' -PresetPath '$($LifecyclePreset.Replace("'", "''"))' -ThrottleLimit 2 -WorkerIsolation $Isolation"
+      & pwsh -NoProfile -NonInteractive -InputFormat Text -OutputFormat Text -EncodedCommand ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Command))) *> (Join-Path $Root "lifecycle-$Isolation.log")
+      $LASTEXITCODE | Should -Be 0 -Because (Get-Content (Join-Path $Root "lifecycle-$Isolation.log") -Raw)
+      Get-Content -LiteralPath (Join-Path $Root 'Tasks/FlatOk/hooks.txt') | Should -BeExactly @('task:before', 'task:after:False')
+      Get-Content -LiteralPath (Join-Path $Root 'Tasks/ScopedFail/hooks.txt') | Should -BeExactly @('task:before', 'task:after:True')
+    }
   }
 }

@@ -542,22 +542,18 @@ function Invoke-SimpleLazyBridge {
 Export-ModuleMember -Function Invoke-SimpleLazyBridge
 '@
       'Initialize.ps1'      = @'
-class LazyProbeTask {
-  [string]$Name
-  [string]$Path
-  [Collections.IDictionary]$Config
-  [bool]$InvocationSucceeded = $false
-  [bool]$InvocationSkipped = $false
-  LazyProbeTask([Collections.IDictionary]$Properties) {
-    $this.Name = $Properties.Name
-    $this.Path = $Properties.Path
-    $this.Config = $Properties.Config
+if (Get-Command Register-DumplingsTaskProvider -ErrorAction Ignore) {
+  Register-DumplingsTaskProvider -Name LazyProbeTask -Create {
+    param([Collections.IDictionary]$Properties)
+    @{
+      Name                = $Properties.Name
+      Path                = $Properties.Path
+      Config              = $Properties.Config
+      ScriptPath          = Join-Path $Properties.Path 'Script.ps1'
+      InvocationSucceeded = $false
+      InvocationSkipped   = $false
+    }
   }
-  [void] Invoke() {
-    . (Join-Path $this.Path 'Script.ps1')
-    $this.InvocationSucceeded = $true
-  }
-  [void] Dispose() {}
 }
 '@
     }
@@ -609,6 +605,7 @@ Export-ModuleMember -Function Get-LazyUnusedSentinel
     Set-Content -LiteralPath (Join-Path $TaskDir 'Config.yaml') 'Type: LazyProbeTask'
     $OutputFile = Join-Path $Root 'result.txt'
     Set-Content -LiteralPath (Join-Path $TaskDir 'Script.ps1') @"
+param(`$Context)
 `$BeforeUsed = `$null -ne (Get-Module -Name LazyUsed)
 `$BeforeUnused = `$null -ne (Get-Module -Name LazyUnused)
 `$ViaModule = Invoke-SimpleLazyBridge -InputValue 'FromMod'

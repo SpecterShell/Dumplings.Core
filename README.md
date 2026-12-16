@@ -31,7 +31,7 @@ Run from the automation workspace. The example uses a sibling Core checkout. For
 | `Arguments` | `Host.ps1` | Structured dictionary passed to the host entrypoint plugin. |
 | `Name` | `Index.ps1` | Task directory names or patterns. Omit to select all immediate children containing `Config.yaml`. Declared dependencies are included. |
 | `Path` | `Index.ps1` | Task root. Defaults to `Tasks` under the current working directory. |
-| `PassThru` | `Host.ps1`, `Index.ps1` | Returns detached results for provider tasks. Only legacy custom classes return live objects that the caller must dispose. |
+| `PassThru` | `Host.ps1`, `Index.ps1` | Returns detached snapshots for completed tasks. |
 | `ThrottleLimit` | `Index.ps1` | Worker count. `1` runs in the coordinator runspace. Larger values use `Start-ThreadJob` (or isolated child processes with `-WorkerIsolation Process`). |
 | `WorkerIsolation` | `Index.ps1`, `Host.ps1` | Worker mode for multi-worker runs: `ThreadJob` (default) or `Process` (`ProcessWorker.ps1` child processes). |
 | `MeasurePerformance` | `Host.ps1`, `Index.ps1` | Write aggregate stage counts, durations and process peak memory to `Outputs/performance.json`. |
@@ -65,7 +65,7 @@ Register-DumplingsTaskProvider -Name ExampleTask -Create {
 
 Declare `param($Context)` in task scripts. Core runs `BeforeTask`, then calls the provider script with `-Context $task` unless `Skip` applies. `Force` and `NoSkip` override `Skip`. Once the task is constructed, `AfterTask` runs even if it skips or the before hook or script throws. It receives the invocation error for that failure. A task blocked by its dependencies never reaches invocation.
 
-An optional `ArtifactOwner` must implement `IDisposable` and be safe to dispose without a PowerShell runspace. Core attaches it to the invocation scope. An installer cache owner tracks owned entries in the live `InstallerFiles` map and leaves borrowed files in place. `-PassThru` returns a detached snapshot after cleanup, without live callbacks, cache handles, or ownership. A flat map with an unregistered custom type can still fall back to a legacy class and return a live object. `PackageTask` and `SimpleTask` require factories.
+An optional `ArtifactOwner` must implement `IDisposable` and be safe to dispose without a PowerShell runspace. Core attaches it to the invocation scope. An installer cache owner tracks owned entries in the live `InstallerFiles` map and leaves borrowed files in place. `-PassThru` returns a detached snapshot after cleanup, without live callbacks, cache handles, or ownership. All task types require a registered task provider factory.
 
 For a standalone provider host, import [`TaskProviders.psm1`](Libraries/TaskProviders.psm1) and [`Logging.psm1`](Libraries/Logging.psm1). Call `Initialize-DumplingsTaskProviders` before registration, pass the invocation scope to `New-DumplingsProviderTask`, then use `Invoke-DumplingsProviderTask`. Dispose the scope and call `Clear-DumplingsTaskProviders` in `finally`. Use `-IfActive` on registration when an initializer should also support command-only imports.
 
@@ -82,13 +82,13 @@ A scoped task selects exactly one enabled task-provider row. It cannot register 
     publish: [official-publication]
 ```
 
-The descriptor's `TaskType` identifies the factory. An optional task-provider `Runtime.ps1` may declare only `Requires`. A root task-provider row defines a template and does not start an active task instance. A flat map inherits the sole matching template for its `Type`. If several match, select one by row ID.
+The descriptor's `TaskType` identifies the factory. An optional task-provider `Runtime.ps1` may declare `Requires` and `Apply`. A root task-provider row defines a template and does not start an active task instance. A flat map inherits the sole matching template for its `Type`. If several match, select one by row ID.
 
 The factory also receives a read-only `Services` map and `TaskPreset` provenance: `Path` (task configuration file), `RootPath` (root preset file), `EntryId`, and `ConfigOrigins`. An unbound optional role is absent. An explicit `publish: []` supplies an empty list, which disables publication on the package provider without falling back to legacy submission. This service route is opt-in.
 
 A task can also select runtime plugin rows from the root's trusted stores. Reusing a root row ID overlays its settings in the task without mutating the root. Bindings select the local ID first. Borrowing a root service requires an explicit ID and that service must be ungrouped. A borrowed service keeps its existing bindings. Overlay its row as well if this task needs different dependencies.
 
-Core checks task-provider config during planning and validates the scoped service graph before applying any task instances. Worker imports include the selected tasks' owner closure. Task-only owners can declare `BeforeTask`, `AfterTask`, and `TaskCompleted`. Owners with other lifecycle phases must be in the root plan. Core disposes the task runtime before closing the task scope and leaves borrowed root services open. A task runtime cannot reconfigure a shared command module.
+Core checks task-provider config during planning and validates the scoped service graph before applying any task instances. Worker imports include the selected tasks' owner closure. Task-scoped runtimes can register `task:before` and `task:after` lifecycle hooks via `$Context.On(...)`. Core disposes the task runtime before closing the task scope and leaves borrowed root services open. A task runtime cannot reconfigure a shared command module.
 
 Runtime callbacks can call `$Context.GetConfigDirectory('/Path')` to resolve a path relative to the preset file that supplied it. The argument is a JSON Pointer into the effective configuration. Descriptor defaults resolve relative to the plugin directory.
 
@@ -155,20 +155,21 @@ The generated `Import-Plugins.ps1` loads commands and initializers without activ
 
 ### Lifecycle hooks
 
-Core runs only the `Hooks/<phase>.ps1` scripts declared by selected plugin owners. Coordinator hooks cannot depend on initialization that runs only in workers.
+Core dispatches Cordis lifecycle events registered in `Runtime.ps1` via `$Context.On('<event>', { param($EventContext) ... })`. Coordinator hooks cannot depend on initialization that runs only in workers.
 
-| Hook | Scope | Typical use |
+| Event | Scope | Typical use |
 | --- | --- | --- |
-| `RunnerStarting` | Coordinator, once | Initialize process-wide brokers or shared resources. |
-| `WorkerStarting` | Every worker | Initialize runspace-local state. |
-| `BeforeTask` | Worker, before invoking a constructed task | Assign task ownership or acquisition context. |
-| `AfterTask` | Worker, before disposing task resources | Release runspace-bound resources after a task succeeds, skips, or fails. |
-| `TaskCompleted` | Worker, after task runtime and scope disposal | Observe `Outcome` and `InvocationError`. Observer failures warn without changing the outcome. |
-| `WorkerStopping` | Every worker | Dispose runspace-local resources. |
-| `BeforeForcedWorkerStop` | Coordinator, when jobs remain active at shutdown | Capture diagnostics and stop resources before terminating jobs. |
-| `RunnerStopping` | Coordinator, once | Drain queues and dispose process-wide resources. |
+| `providers:register` | Coordinator & Process worker | Register source providers before sealing the registry. |
+| `runner:starting` | Coordinator, once | Initialize process-wide brokers or shared resources. |
+| `worker:starting` | Every worker | Initialize runspace-local state. |
+| `task:before` | Worker / task runtime, before invoking a task | Assign task ownership, acquisition context, or deferred Ice checks. |
+| `task:after` | Worker / task runtime, before disposing task resources | Release runspace-bound resources or observe cached installers after a task succeeds, skips, or fails. |
+| `task:completed` | Worker, after task runtime and scope disposal | Observe `Outcome` and `InvocationError`. Observer failures warn without changing the outcome. |
+| `worker:stopping` | Every worker | Dispose runspace-local resources. |
+| `worker:before-forced-stop` | Coordinator, when jobs remain active at shutdown | Capture diagnostics and stop resources before terminating jobs. |
+| `runner:stopping` | Coordinator, once | Drain queues and dispose process-wide resources. |
 
-Startup and `BeforeTask` hooks run in dependency order and stop on the first failure. Cleanup dispatch runs in reverse order, attempts every hook, and aggregates failures. Scripts receive one mutable `-Context` dictionary. Keep plugin-specific state under `Context.Items`. Coordinator hooks expose `StopReason`, `RunningJobs`, and `TaskStates`. Task states are `Pending`, `Running`, `Succeeded`, `Failed`, `Skipped`, and `Blocked`. In worker hooks, `PluginRegistry` and `PluginRuntime` expose the worker's root Cordis registry and runtime (attached to `$WorkerHookContext.Scope`). `Registry` is the separate coordinator registry for [source providers](#providers-and-resource-ownership).
+Startup and `task:before` hooks run in dependency order and stop on the first failure. Cleanup dispatch runs in reverse order (`-Reverse`), attempts every hook, and aggregates failures. Handlers receive one mutable context dictionary. Keep plugin-specific state under `Context.Items`. Coordinator hooks expose `StopReason`, `RunningJobs`, and `TaskStates`. Task states are `Pending`, `Running`, `Succeeded`, `Failed`, `Skipped`, and `Blocked`. In worker hooks, `PluginRegistry` and `PluginRuntime` expose the worker's root Cordis registry and runtime (attached to `$WorkerHookContext.Scope`). `Registry` is the separate coordinator registry for [source providers](#providers-and-resource-ownership).
 
 ## Providers and resource ownership
 
@@ -275,7 +276,6 @@ Compiled C# sources and pinned NuGet assemblies use content-hash disk caches out
 | `Framework.psm1` | Source provider registration, task binding and invocation over the managed provider registry and resource scopes. |
 | `Host.psm1` | Primary Cordis host entrypoint (`Start-DumplingsHost`), `host:bootstrap`/`host:starting`/`host:stopping` lifecycle, preset audit (`Format-DumplingsPresetAudit`), and `core.host` service. |
 | `Logging.psm1` | Shared runner and task log rendering (`Set-DumplingsLogSink` / `Get-DumplingsLogSink`). |
-| `ModuleHooks.psm1` | Hook discovery and ordered invocation. |
 | `PluginLayout.psm1` | Descriptor validation (`Activation`, `Runtime`, `Defaults`, `ConfigSchema`) and dependency ordering. |
 | `PluginStore.psm1` | Preset load planning (`-PatchPath`), cached `DefaultsData`, and plugin store export. |
 | `PluginRuntime.psm1` | Standalone activation, `PluginRealm`/`PluginFiber` hierarchy, zero-cost `Lazy` loading, hooks, and effects over `Assets/Framework.cs`. |

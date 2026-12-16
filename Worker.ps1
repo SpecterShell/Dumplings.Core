@@ -8,7 +8,7 @@
 .PARAMETER WorkerId
   Numeric worker identity used for logging, ownership, and progress.
 .PARAMETER PassThru
-  Return detached provider task results, or live objects for legacy custom classes.
+  Return detached provider task results.
 #>
 param ([Parameter(Mandatory)]$Context, [int]$WorkerId, [switch]$PassThru)
 
@@ -38,7 +38,7 @@ $WorkerHookContext = [ordered]@{
   Storage = $Context.Storage; CachePath = $Context.CachePath; OutputPath = $Context.OutputPath
   IsParallel = $Context.IsParallel; WorkerName = $WokName; WorkerId = $WorkerId
   Registry = $Context.Registry; Scope = $null; PluginRuntime = $null; PluginRegistry = $null
-  Items = [ordered]@{}; HookName = $null; HookPath = $null
+  Items = [ordered]@{}
 }
 $PluginDirectories = @($Context.PluginPlan.Directories | ForEach-Object { [IO.Path]::TrimEndingDirectorySeparator($_) + [IO.Path]::DirectorySeparatorChar })
 $PathComparer = if ($IsWindows) { [StringComparer]::OrdinalIgnoreCase } else { [StringComparer]::Ordinal }
@@ -54,7 +54,7 @@ try {
   $WorkerHookContext.Scope = $Context.WorkerScopes.CreateChild($WokName)
   $StartedAt = [Diagnostics.Stopwatch]::GetTimestamp()
   try {
-    foreach ($Library in 'AssemblyCache', 'Synchronization', 'ModuleHooks', 'Execution', 'Logging', 'Framework', 'PluginStore') {
+    foreach ($Library in 'AssemblyCache', 'Synchronization', 'Execution', 'Logging', 'Framework', 'PluginStore') {
       $LibraryPath = Join-Path $Context.CorePath 'Libraries' "$Library.psm1"
       if (-not $PreloadedPaths.Contains($LibraryPath)) {
         Import-Module $LibraryPath -Global -ErrorAction Stop
@@ -108,7 +108,6 @@ try {
   if ($WorkerHookContext.PluginRuntime) {
     PluginRuntime\Invoke-DumplingsPluginHook -Runtime $WorkerHookContext.PluginRuntime -Name 'worker:starting' -Context $WorkerHookContext
   }
-  ModuleHooks\Invoke-DumplingsModuleHook -Plan $Context.HookPlan -Name WorkerStarting -Context $WorkerHookContext
   $TaskObservers = if ($Context.Contains('TaskObservers')) { $Context.TaskObservers } else { $null }
   while ($true) {
     $StartedAt = [Diagnostics.Stopwatch]::GetTimestamp()
@@ -120,17 +119,14 @@ try {
     $StartedAt = [Diagnostics.Stopwatch]::GetTimestamp()
     if ($null -ne $TaskObservers) { $TaskObservers.NotifyStart($TaskName, $WokName, $StartedAt) }
     $Task = $null
-    $LegacyTask = $false
     $Snapshot = $null
     $TaskHookContext = $null
-    $TaskHookPlan = $Context.HookPlan
     $TaskRuntime = $null
     $TaskErrors = [Collections.Generic.List[string]]::new()
     $Outcome = 'Failed'
     try {
       $Record = $Context.Plan.Tasks[$TaskName]
       $IsDynamicRecord = [bool]($Record.PSObject.Properties['IsDynamic'] -and $Record.IsDynamic)
-      if ($Record.PSObject.Properties['TaskPreset'] -and $Record.TaskPreset -and $Record.TaskPreset.HookPlan) { $TaskHookPlan = $Record.TaskPreset.HookPlan }
       $TaskType = $Record.Config.Type
       $TaskHookContext = [ordered]@{
         RootPath = $Context.RootPath; ModulePath = $Context.ModulePath; Preference = $Context.Preference
@@ -139,7 +135,7 @@ try {
         Task = $null; TaskName = $TaskName; InvocationId = [guid]::NewGuid().ToString('N')
         Registry = $Context.Registry; Scope = $WorkerHookContext.Scope.CreateChild($TaskName)
         PluginRuntime = $WorkerHookContext.PluginRuntime; PluginRegistry = $WorkerHookContext.PluginRegistry; TaskRuntime = $null
-        InvocationError = $null; Items = [ordered]@{}; HookName = $null; HookPath = $null
+        InvocationError = $null; Items = [ordered]@{}
       }
       try {
         $Global:DumplingsSessionStorage.TaskScope = $TaskHookContext.Scope
@@ -210,7 +206,6 @@ try {
           if ($null -ne $Record.LastState) { $Properties.LastState = Copy-DumplingsTaskConfiguration $Record.LastState }
         }
         if ($null -ne $EffectiveTaskPreset) {
-          if ($EffectiveTaskPreset.HookPlan) { $TaskHookPlan = $EffectiveTaskPreset.HookPlan }
           $EntrySpec = $EffectiveTaskPreset.Instances[$EffectiveTaskPreset.EntryId]
           if ($EntrySpec -and $PluginLoad -and $PluginLoad.LoadPlugin) {
             $null = & $PluginLoad.LoadPlugin $EntrySpec.Owner
@@ -223,11 +218,7 @@ try {
             ConfigOrigins = Copy-DumplingsTaskConfiguration $EffectiveTaskPreset.Origin
           }
         }
-        $Task = TaskProviders\New-DumplingsProviderTask -Name $TaskType -Properties $Properties -Scope $TaskHookContext.Scope -AllowLegacy:($null -eq $EffectiveTaskPreset)
-        if ($null -eq $Task) {
-          $LegacyTask = $true
-          $Task = New-Object -TypeName $TaskType -ArgumentList $Properties
-        }
+        $Task = TaskProviders\New-DumplingsProviderTask -Name $TaskType -Properties $Properties -Scope $TaskHookContext.Scope
         $TaskHookContext.Task = $Task
         try {
           if ($CoordinatorRuntime) {
@@ -239,9 +230,7 @@ try {
           if ($TaskRuntime) {
             PluginRuntime\Invoke-DumplingsPluginHook -Runtime $TaskRuntime -Name 'task:before' -Context $TaskHookContext
           }
-          ModuleHooks\Invoke-DumplingsModuleHook -Plan $TaskHookPlan -Name BeforeTask -Context $TaskHookContext
-          if ($LegacyTask) { $Task.Invoke() }
-          else { TaskProviders\Invoke-DumplingsProviderTask -Task $Task -Preference $Context.Preference -ErrorAction Stop }
+          TaskProviders\Invoke-DumplingsProviderTask -Task $Task -Preference $Context.Preference -ErrorAction Stop
         } catch {
           $Task.InvocationSucceeded = $false
           $Task.InvocationSkipped = $false
@@ -250,13 +239,6 @@ try {
           $TaskErrors.Add($ErrMsg)
           Write-Log "A task lifecycle operation failed: $_" -Level Error
         } finally {
-          try { ModuleHooks\Invoke-DumplingsModuleHook -Plan $TaskHookPlan -Name AfterTask -Context $TaskHookContext }
-          catch {
-            $Task.InvocationSucceeded = $false
-            $Task.InvocationSkipped = $false
-            $TaskErrors.Add($_.Exception.Message)
-            Write-Log "A task cleanup hook failed: $_" -Level Error
-          }
           if ($TaskRuntime) {
             try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $TaskRuntime -Name 'task:after' -Context $TaskHookContext -Reverse }
             catch {
@@ -302,7 +284,7 @@ try {
           $TaskErrors.Add($_.Exception.Message)
         }
       }
-      if ($PassThru -and !$LegacyTask) { $Snapshot = TaskProviders\New-DumplingsTaskSnapshot -Task $Task -Type $TaskType }
+      if ($PassThru) { $Snapshot = TaskProviders\New-DumplingsTaskSnapshot -Task $Task -Type $TaskType }
       $Outcome = if ($Task.InvocationSucceeded) { 'Succeeded' } elseif ($Task.InvocationSkipped) { 'Skipped' } else { 'Failed' }
       if ($Outcome -eq 'Succeeded' -and $null -ne $TaskExports -and $TaskExports.get_Count() -gt 0 -and $Context.Contains('TaskExports') -and $null -ne $Context['TaskExports']) {
         $Context['TaskExports'][$TaskName] = Copy-DumplingsTaskConfiguration $TaskExports
@@ -315,8 +297,6 @@ try {
       if ($null -ne $TaskHookContext) {
         $TaskHookContext.Outcome = $Outcome
         if ($TaskErrors.Count) { $TaskHookContext.InvocationError = $TaskErrors -join [Environment]::NewLine }
-        try { ModuleHooks\Invoke-DumplingsModuleHook -Plan $TaskHookPlan -Name TaskCompleted -Context $TaskHookContext }
-        catch { Write-Log "Failed to report task completion: $_" -Level Warning }
         if ($WorkerHookContext.PluginRuntime) {
           try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $WorkerHookContext.PluginRuntime -Name 'task:completed' -Context $TaskHookContext -Reverse }
           catch { Write-Log "Failed to run plugin task:completed hook: $_" -Level Warning }
@@ -330,10 +310,6 @@ try {
       if ($Context.Performance) { $Context.Performance.Record('TaskExecution', $StartedAt) }
       if ($null -ne $TaskObservers) { $TaskObservers.NotifyComplete($TaskName, $WokName, $Outcome, $StartedAt) }
       if ($Snapshot) { Write-Output -InputObject $Snapshot }
-      if ($LegacyTask -and $Task) {
-        if ($PassThru) { Write-Output -InputObject $Task }
-        else { try { $Task.Dispose() } catch { Write-Log "Task cleanup failed: $_" -Level Warning } }
-      }
       $Global:DumplingsLogIdentifier = @($WokName)
       Write-Progress -Id 0 -Activity Dumplings -PercentComplete (100 * $Context.Scheduler.CompletedCount / $Context.Scheduler.Count) -Status "$($Context.Scheduler.CompletedCount)/$($Context.Scheduler.Count)" -CurrentOperation $TaskName
     }
@@ -344,9 +320,6 @@ try {
   $Context.Scheduler.FailWorker($WokName)
   try {
     try {
-      if (Get-Command 'ModuleHooks\Invoke-DumplingsModuleHook' -ErrorAction SilentlyContinue) {
-        ModuleHooks\Invoke-DumplingsModuleHook -Plan $Context.HookPlan -Name WorkerStopping -Context $WorkerHookContext
-      }
       if ($WorkerHookContext.PluginRuntime) {
         try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $WorkerHookContext.PluginRuntime -Name 'worker:stopping' -Context $WorkerHookContext -Reverse }
         catch { Write-Log "Failed to run plugin worker:stopping hook: $_" -Level Warning }

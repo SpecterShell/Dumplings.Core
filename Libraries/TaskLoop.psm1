@@ -2,7 +2,6 @@
 #Requires -Version 7.6
 
 Import-Module (Join-Path $PSScriptRoot 'Synchronization.psm1') -ErrorAction Stop
-Import-Module (Join-Path $PSScriptRoot 'ModuleHooks.psm1') -ErrorAction Stop
 Import-Module (Join-Path $PSScriptRoot 'TaskDependency.psm1') -ErrorAction Stop
 Import-Module (Join-Path $PSScriptRoot 'WorkerState.psm1') -ErrorAction Stop
 Import-Module (Join-Path $PSScriptRoot 'Execution.psm1') -ErrorAction Stop
@@ -71,7 +70,7 @@ function Invoke-DumplingsTaskLoop {
   .PARAMETER Path
     Task root directory. Defaults to Tasks under HostContext.RootPath.
   .PARAMETER PassThru
-    Return detached task snapshots (or live objects for legacy custom task classes).
+    Return detached task snapshots.
   .PARAMETER ThrottleLimit
     Worker concurrency. 1 runs inline in the coordinator runspace; >1 uses Start-ThreadJob.
   .PARAMETER Timeout
@@ -149,7 +148,6 @@ function Invoke-DumplingsTaskLoop {
   $Failure = $null
 
   try {
-    $HookPlan = ModuleHooks\Get-DumplingsModuleHookPlan -ModulePath $ModulePath -ModuleDirectory $PluginPlan.Directories
     if (-not (Test-Path -LiteralPath $Path -PathType Container)) { throw "Task directory '$Path' does not exist." }
     $Path = (Resolve-Path -LiteralPath $Path).ProviderPath
     [string[]]$SelectedTaskNames = if ($Name) {
@@ -198,7 +196,6 @@ function Invoke-DumplingsTaskLoop {
                 Id           = $PlanEntry.Id
                 Directory    = $PlanEntry.Directory
                 Metadata     = $PlanEntry.Metadata
-                Hooks        = $PlanEntry.Hooks
                 Activation   = $PlanEntry.Activation
                 Requires     = $PlanEntry.Requires
                 Initialize   = $PlanEntry.Initialize
@@ -295,7 +292,6 @@ function Invoke-DumplingsTaskLoop {
       OutputPath               = $OutputPath
       Plan                     = $Plan
       Scheduler                = $Scheduler
-      HookPlan                 = $HookPlan
       Performance              = $Performance
       TaskObservers            = if ($HostContext -and $HostContext.Contains('TaskObservers')) { $HostContext.TaskObservers } else { $null }
       Registry                 = $Registry
@@ -323,8 +319,6 @@ function Invoke-DumplingsTaskLoop {
       Registry        = $Registry
       Scope           = $RunScope
       Items           = [ordered]@{}
-      HookName        = $null
-      HookPath        = $null
     }
 
     if ($Runtime) {
@@ -336,7 +330,6 @@ function Invoke-DumplingsTaskLoop {
       PluginRuntime\Invoke-DumplingsPluginHook -Runtime $CoordinatorPluginRuntime -Name 'providers:register' -Context $RunnerHookContext
       PluginRuntime\Invoke-DumplingsPluginHook -Runtime $CoordinatorPluginRuntime -Name 'runner:starting' -Context $RunnerHookContext
     }
-    ModuleHooks\Invoke-DumplingsModuleHook -Plan $HookPlan -Name RunnerStarting -Context $RunnerHookContext
 
     # Seal the run-owned provider registry before notifying plugins that task planning is complete.
     $Registry.Seal()
@@ -697,8 +690,6 @@ function Invoke-DumplingsTaskLoop {
           try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $Runtime -Name 'worker:before-forced-stop' -Context $RunnerHookContext -Reverse }
           catch { Write-Log "Forced-stop plugin hook failed: $_" -Level Warning }
         }
-        try { ModuleHooks\Invoke-DumplingsModuleHook -Plan $HookPlan -Name BeforeForcedWorkerStop -Context $RunnerHookContext }
-        catch { Write-Log "Forced-stop cleanup failed: $_" -Level Warning }
       }
     }
     if ($ActiveProcesses.Count) {
@@ -736,8 +727,6 @@ function Invoke-DumplingsTaskLoop {
       try { $WorkerScopes.Dispose() } catch { Write-Log "Worker resource cleanup failed: $_" -Level Warning }
     }
     if ($RunnerHookContext) {
-      try { ModuleHooks\Invoke-DumplingsModuleHook -Plan $HookPlan -Name RunnerStopping -Context $RunnerHookContext }
-      catch { Write-Log "Runner cleanup failed: $_" -Level Warning }
       if ($CoordinatorPluginRuntime) {
         try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $CoordinatorPluginRuntime -Name 'runner:stopping' -Context $RunnerHookContext -Reverse }
         catch { Write-Log "Runner coordinator plugin cleanup failed: $_" -Level Warning }

@@ -2,11 +2,12 @@ BeforeAll {
   $CoreRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 
   function Set-RunnerFixtureDescriptor {
-    param ([string]$Directory, [string[]]$Hooks, [string]$Dependencies = '@()', [string]$Modules = '@()', [switch]$Runtime)
+    param ([string]$Directory, [string]$Dependencies = '@()', [string]$Modules = '@()', [switch]$Runtime, [string]$Activation = '', [switch]$NoInitialize)
     Set-Content -LiteralPath (Join-Path $Directory 'README.md') 'Offline runner fixture'
     Set-Content -LiteralPath (Join-Path $Directory 'LICENSE') 'Apache-2.0'
-    $HookEntries = $(foreach ($Hook in $Hooks) { "'$Hook'" }) -join ', '
+    $InitEntry = if (-not $NoInitialize) { "Initialize = 'Initialize.ps1'" }
     $RuntimeEntry = if ($Runtime) { "Runtime = 'Runtime.ps1'" }
+    $ActivationEntry = if ($Activation) { "Activation = '$Activation'" }
     Set-Content -LiteralPath (Join-Path $Directory 'Plugin.psd1') @"
 @{
   Id = '$(Split-Path $Directory -Leaf)'
@@ -16,9 +17,9 @@ BeforeAll {
   PowerShellVersion = '7.6'
   Dependencies = $Dependencies
   Modules = $Modules
-  Initialize = 'Initialize.ps1'
-  Hooks = @($HookEntries)
+  $InitEntry
   $RuntimeEntry
+  $ActivationEntry
 }
 "@
   }
@@ -35,50 +36,75 @@ BeforeAll {
 
   function Invoke-TestRunner {
     param ([string]$Root, [int]$Workers = 1, [string]$BeforeTask = '', [int]$Timeout = 20, [string]$WorkerStarting = '', [switch]$Interrupt)
-    $null = New-Item (Join-Path $Root 'Modules' 'Probe' 'Hooks') -ItemType Directory -Force
+    $null = New-Item (Join-Path $Root 'Modules' 'Probe') -ItemType Directory -Force
+    $null = New-Item (Join-Path $Root 'Modules' 'ProbeHost') -ItemType Directory -Force
     Set-Content (Join-Path $Root 'Preference.yaml') "Timeout: $Timeout`nPluginPreset: must-not-be-used.yaml"
     Set-Content (Join-Path $Root 'Preset.yaml') @'
 - { id: fixtures, name: 'core:plugin-store', config: { path: Modules } }
+- { id: probeHost, name: ProbeHost }
 - { id: probe, name: Probe, config: { Value: configured } }
 '@
-    $HookNames = @('RunnerStopping'; if ($BeforeTask) { 'BeforeTask' }; if ($WorkerStarting) { 'WorkerStarting' })
-    Set-RunnerFixtureDescriptor -Directory (Join-Path $Root 'Modules' 'Probe') -Hooks $HookNames -Runtime
-    Set-Content (Join-Path $Root 'Modules' 'Probe' 'Runtime.ps1') @'
+    Set-RunnerFixtureDescriptor -Directory (Join-Path $Root 'Modules' 'ProbeHost') -Runtime -Activation 'Host' -NoInitialize
+    Set-Content (Join-Path $Root 'Modules' 'ProbeHost' 'Runtime.ps1') @'
+@{
+  Apply = {
+    param($Context)
+    $Context.On('runner:stopping', {
+      param($EventContext)
+      $EventContext.TaskStates | ConvertTo-Json | Set-Content (Join-Path $EventContext.OutputPath 'states.json')
+      $EventContext.StopReason | Set-Content (Join-Path $EventContext.OutputPath 'reason.txt')
+    })
+  }
+}
+'@
+    Set-RunnerFixtureDescriptor -Directory (Join-Path $Root 'Modules' 'Probe') -Runtime
+    $BeforeHandler = if ($BeforeTask) { "`$Context.On('task:before', { $BeforeTask })" } else { '' }
+    $WorkerStartHandler = if ($WorkerStarting) { "`$Context.On('worker:starting', { param(`$Context); $WorkerStarting })" } else { '' }
+    Set-Content (Join-Path $Root 'Modules' 'Probe' 'Runtime.ps1') @"
 @{
   Provides = @('fixture.worker')
-  Apply = { param($Context, $Config) $Context.Provide('fixture.worker', $Config.Value) }
-}
-'@
-    Set-Content (Join-Path $Root 'Modules' 'Probe' 'Initialize.ps1') @'
-class ProbeTask {
-  [string]$Name
-  [Collections.IDictionary]$Config
-  [bool]$InvocationSucceeded = $false
-  [bool]$InvocationSkipped = $false
-  [long]$Started
-  [long]$Finished
-  ProbeTask([Collections.IDictionary]$Properties) { $this.Name = $Properties.Name; $this.Config = $Properties.Config }
-  [void] Invoke() {
-    if ($Global:DumplingsSessionStorage.PluginRegistry.Resolve('fixture.worker', 'probe') -cne 'configured') {
-      throw 'Task cannot see the configured worker runtime.'
-    }
-    $this.Started = [Diagnostics.Stopwatch]::GetTimestamp()
-    Start-Sleep -Milliseconds ([int]$this.Config.Delay)
-    $this.Finished = [Diagnostics.Stopwatch]::GetTimestamp()
-    $this.InvocationSucceeded = $true
+  Apply = {
+    param(`$Context, `$Config)
+    `$Context.Provide('fixture.worker', `$Config.Value)
+    $WorkerStartHandler
+    $BeforeHandler
   }
-  [void] Dispose() {}
+}
+"@
+    Set-Content (Join-Path $Root 'Modules' 'Probe' 'Initialize.ps1') @'
+if (Get-Command Register-DumplingsTaskProvider -ErrorAction Ignore) {
+  Register-DumplingsTaskProvider -Name ProbeTask -Create {
+    param([Collections.IDictionary]$Properties)
+    @{
+      Name                = $Properties.Name
+      Path                = $Properties.Path
+      Config              = $Properties.Config
+      ScriptPath          = Join-Path $Properties.Path 'Script.ps1'
+      InvocationSucceeded = $false
+      InvocationSkipped   = $false
+      Started             = 0L
+      Finished            = 0L
+    }
+  } -Snapshot {
+    param($Task)
+    @{ Started = $Task.Started; Finished = $Task.Finished }
+  }
 }
 '@
-    if ($BeforeTask) { Set-Content (Join-Path $Root 'Modules' 'Probe' 'Hooks' 'BeforeTask.ps1') $BeforeTask }
-    if ($WorkerStarting) { Set-Content (Join-Path $Root 'Modules' 'Probe' 'Hooks' 'WorkerStarting.ps1') $WorkerStarting }
-    Set-Content (Join-Path $Root 'Modules' 'Probe' 'Hooks' 'RunnerStopping.ps1') 'param($Context) $Context.TaskStates | ConvertTo-Json | Set-Content (Join-Path $Context.OutputPath "states.json"); $Context.StopReason | Set-Content (Join-Path $Context.OutputPath "reason.txt")'
     foreach ($Name in '#Provider', 'AConsumer', 'ZIndependent') {
       $TaskPath = New-Item (Join-Path $Root 'Tasks' $Name) -ItemType Directory -Force
       $Content = "Type: ProbeTask`nDelay: $(if ($Name -eq '#Provider') { 1000 } else { 1 })"
       if ($Name -eq 'AConsumer') { $Content += "`nDependsOn: ['#Provider']" }
       Set-Content (Join-Path $TaskPath 'Config.yaml') $Content
-      Set-Content (Join-Path $TaskPath 'Script.ps1') '# No external actions.'
+      Set-Content (Join-Path $TaskPath 'Script.ps1') @'
+param($Context)
+if ($Global:DumplingsSessionStorage.PluginRegistry.Resolve('fixture.worker', 'probe') -cne 'configured') {
+  throw 'Task cannot see the configured worker runtime.'
+}
+$Context.Started = [Diagnostics.Stopwatch]::GetTimestamp()
+Start-Sleep -Milliseconds ([int]$Context.Config.Delay)
+$Context.Finished = [Diagnostics.Stopwatch]::GetTimestamp()
+'@
     }
     $Runner = Join-Path $CoreRoot 'Index.ps1'
     $Command = "Set-Location '$($Root.Replace("'", "''"))'; & '$($Runner.Replace("'", "''"))' -ThrottleLimit $Workers -PassThru -MeasurePerformance | Select-Object Name, Started, Finished, InvocationSucceeded | ConvertTo-Json | Set-Content result.json"
@@ -92,35 +118,35 @@ class ProbeTask {
 
   function Initialize-FrameworkRunnerFixture {
     param ([string]$Root, [string]$Scenario)
+    $HostModule = Join-Path $Root 'Modules' 'FrameworkProbeHost'
     $Module = Join-Path $Root 'Modules' 'FrameworkProbe'
-    $null = New-Item (Join-Path $Module 'Hooks') -ItemType Directory -Force
+    $null = New-Item $HostModule, $Module -ItemType Directory -Force
     $Timeout = if ($Scenario -eq 'Timeout') { 5 } else { 25 }
     Set-Content (Join-Path $Root 'Preference.yaml') "Timeout: $Timeout`nProbeScenario: $Scenario"
-    Set-Content (Join-Path $Root 'Preset.yaml') "- { id: fixtures, name: 'core:plugin-store', config: { path: Modules } }`n- { name: FrameworkProbe }"
+    Set-Content (Join-Path $Root 'Preset.yaml') "- { id: fixtures, name: 'core:plugin-store', config: { path: Modules } }`n- { name: FrameworkProbeHost }`n- { name: FrameworkProbe }"
+    Set-RunnerFixtureDescriptor -Directory $HostModule -Runtime -Activation 'Host' -NoInitialize
+    Set-RunnerFixtureDescriptor -Directory $Module -Runtime
     Set-Content (Join-Path $Module 'Initialize.ps1') @'
-$Global:DumplingsStorage['FrameworkProbe'].Events["import/$([runspace]::DefaultRunspace.InstanceId)"] = 'started'
-# Caller disposal must still work after the thread-job runspace closes.
-[NoRunspaceAffinity()]
-class FrameworkProbeTask {
-  [string]$Name
-  [string]$Path
-  [Collections.IDictionary]$Config
-  [bool]$InvocationSucceeded
-  [bool]$InvocationSkipped
-  [string]$Result
-  [IO.MemoryStream]$Resource
-  FrameworkProbeTask([Collections.IDictionary]$Properties) {
-    $this.Name = $Properties.Name
-    $this.Path = $Properties.Path
-    $this.Config = $Properties.Config
+if (Get-Command Register-DumplingsTaskProvider -ErrorAction Ignore) {
+  $Global:DumplingsStorage['FrameworkProbe'].Events["import/$([runspace]::DefaultRunspace.InstanceId)"] = 'started'
+  Register-DumplingsTaskProvider -Name FrameworkProbeTask -Create {
+    param([Collections.IDictionary]$Properties)
+    $Resource = [IO.MemoryStream]::new()
+    $Global:DumplingsStorage['FrameworkProbe'].Resources["model/$($Properties.Name)"] = $Resource
+    @{
+      Name                = $Properties.Name
+      Path                = $Properties.Path
+      Config              = $Properties.Config
+      ScriptPath          = Join-Path $Properties.Path 'Script.ps1'
+      InvocationSucceeded = $false
+      InvocationSkipped   = $false
+      Result              = $null
+      ArtifactOwner       = $Resource
+    }
+  } -Snapshot {
+    param($Task)
+    @{ Result = $Task.Result }
   }
-  [void] Invoke() {
-    $this.Resource = [IO.MemoryStream]::new()
-    $Global:DumplingsStorage['FrameworkProbe'].Resources["model/$($this.Name)"] = $this.Resource
-    $this.Result = & (Join-Path $this.Path 'Script.ps1')
-    $this.InvocationSucceeded = $true
-  }
-  [void] Dispose() { $this.Resource?.Dispose() }
 }
 '@
     Set-Content (Join-Path $Module 'InvokeService.ps1') @'
@@ -138,85 +164,106 @@ if ($Probe.Rendezvous) {
 if ($Channel -eq 'alpha') { throw 'Expected alpha service failure.' }
 "${HttpClient}:${Channel}"
 '@
-    $Hooks = @{
-      RunnerStarting         = @'
-$Probe = $Context.Storage['FrameworkProbe'] = @{
-  Events = [Collections.Concurrent.ConcurrentDictionary[string,string]]::new()
-  Resources = [Collections.Concurrent.ConcurrentDictionary[string,IO.MemoryStream]]::new()
-  Coordinator = [runspace]::DefaultRunspace.InstanceId
-  Rendezvous = $null
-}
-$Resource = [IO.MemoryStream]::new()
-$Context.Scope.Own($Resource)
-$Probe.Resources['run'] = $Resource
-$Probe.Registry = $Context.Registry
-if ($Context.ThrottleLimit -gt 1 -and $Context.Preference.ProbeScenario -eq 'Valid') {
-  $Probe.Rendezvous = [Threading.CountdownEvent]::new(2)
-  $Context.Scope.Own($Probe.Rendezvous)
-}
-$Context.Registry.Register('http', 'offline', 'fixture-http')
-$Context.Registry.Register('http', 'other', 'other-http')
-$Module = Split-Path $PSScriptRoot -Parent
-$Context.Registry.Register('probe-script', 'default', (Join-Path $Module 'InvokeService.ps1'))
-if ($Context.Preference.ProbeScenario -eq 'StartupFailure') {
-  throw 'Expected coordinator startup failure.'
-}
-'@
-      WorkerStarting         = @'
-if (-not [object]::ReferenceEquals($Context.Registry, $Probe.Registry)) { throw 'Worker received another registry.' }
-$Resource = [IO.MemoryStream]::new()
-$Context.Scope.Own($Resource)
-$Probe.Resources["worker/$($Context.WorkerId)"] = $Resource
-'@
-      BeforeTask             = @'
-if (-not [object]::ReferenceEquals($Context.Registry, $Probe.Registry)) { throw 'Task received another registry.' }
-$Context.Items.Scope = $Context.Scope
-$Resource = [IO.MemoryStream]::new()
-$Context.Scope.Own($Resource)
-$Probe.Resources["task/$($Context.TaskName)"] = $Resource
-$Probe.Events["before/$($Context.TaskName)"] = [string]$Context.WorkerId
-if ($Context.Preference.ProbeScenario -eq 'Timeout' -and $Context.TaskName -eq 'Alpha') {
-  Start-Sleep -Seconds 30
-}
-'@
-      AfterTask              = @'
-if (-not [object]::ReferenceEquals($Context.Scope, $Context.Items.Scope) -or
-    -not $Probe.Resources["task/$($Context.TaskName)"].CanRead) { throw 'Task context changed before AfterTask.' }
-$Probe.Events["after/$($Context.TaskName)"] = if ($Context.InvocationError) { $Context.InvocationError.Exception.Message } else { 'ok' }
-'@
-      WorkerStopping         = @'
-if ($null -ne $Global:DumplingsSessionStorage['TaskScope']) {
-  throw 'Task session state survived into worker cleanup.'
-}
-foreach ($Entry in $Probe.Events.GetEnumerator()) {
-  if ($Entry.Key -like 'before/*' -and $Entry.Value -eq [string]$Context.WorkerId) {
-    $Name = $Entry.Key.Substring('before/'.Length)
-    if ($Probe.Resources["task/$Name"].CanRead -or $Probe.Resources["service/$($Name.ToLowerInvariant())"]?.CanRead) {
-      throw "Task resources for $Name survived into worker cleanup."
-    }
+    $ServiceScriptPath = (Join-Path $Module 'InvokeService.ps1').Replace("'", "''")
+    Set-Content (Join-Path $HostModule 'Runtime.ps1') @"
+@{
+  Apply = {
+    param(`$Context)
+    `$Context.On('runner:starting', {
+      param(`$EventContext)
+      `$Probe = `$EventContext.Storage['FrameworkProbe'] = @{
+        Events      = [Collections.Concurrent.ConcurrentDictionary[string,string]]::new()
+        Resources   = [Collections.Concurrent.ConcurrentDictionary[string,IO.MemoryStream]]::new()
+        Coordinator = [runspace]::DefaultRunspace.InstanceId
+        Rendezvous  = `$null
+      }
+      `$Resource = [IO.MemoryStream]::new()
+      `$EventContext.Scope.Own(`$Resource)
+      `$Probe.Resources['run'] = `$Resource
+      `$Probe.Registry = `$EventContext.Registry
+      if (`$EventContext.ThrottleLimit -gt 1 -and `$EventContext.Preference.ProbeScenario -eq 'Valid') {
+        `$Probe.Rendezvous = [Threading.CountdownEvent]::new(2)
+        `$EventContext.Scope.Own(`$Probe.Rendezvous)
+      }
+      `$EventContext.Registry.Register('http', 'offline', 'fixture-http')
+      `$EventContext.Registry.Register('http', 'other', 'other-http')
+      `$EventContext.Registry.Register('probe-script', 'default', '$ServiceScriptPath')
+      if (`$EventContext.Preference.ProbeScenario -eq 'StartupFailure') {
+        throw 'Expected coordinator startup failure.'
+      }
+    })
+    `$Context.On('worker:before-forced-stop', {
+      param(`$EventContext)
+      `$Probe = `$EventContext.Storage['FrameworkProbe']
+      if (`$Probe.Events.ContainsKey('before/Alpha')) {
+        `$Probe.Events['alpha-open-at-forced-stop'] = [string]`$Probe.Resources['task/Alpha'].CanRead
+      }
+    })
+    `$Context.On('runner:stopping', {
+      param(`$EventContext)
+      `$Probe = `$EventContext.Storage['FrameworkProbe']
+      `$Probe.Events['stop'] = `$EventContext.StopReason
+      `$Probe.Events['run-open-at-stop'] = [string]`$Probe.Resources['run'].CanRead
+      `$Probe.Events['open-workers-at-stop'] = [string]@(`$Probe.Resources.GetEnumerator() | Where-Object { `$_.Key -like 'worker/*' -and `$_.Value.CanRead }).Count
+      if (`$Probe.Resources.ContainsKey('task/Alpha')) {
+        `$Probe.Events['alpha-open-at-stop'] = [string]`$Probe.Resources['task/Alpha'].CanRead
+      }
+      `$Probe.States = `$EventContext.TaskStates
+    })
   }
 }
-$Probe.Events["worker-stop/$($Context.WorkerId)"] = [string]($Probe.Resources["worker/$($Context.WorkerId)"].CanRead -and $Probe.Resources['run'].CanRead)
-'@
-      BeforeForcedWorkerStop = @'
-if ($Probe.Events.ContainsKey('before/Alpha')) {
-  $Probe.Events['alpha-open-at-forced-stop'] = [string]$Probe.Resources['task/Alpha'].CanRead
+"@
+    Set-Content (Join-Path $Module 'Runtime.ps1') @'
+@{
+  Apply = {
+    param($Context)
+    $Context.On('worker:starting', {
+      param($EventContext)
+      $Probe = $EventContext.Storage['FrameworkProbe']
+      if (-not [object]::ReferenceEquals($EventContext.Registry, $Probe.Registry)) { throw 'Worker received another registry.' }
+      $Resource = [IO.MemoryStream]::new()
+      $EventContext.Scope.Own($Resource)
+      $Probe.Resources["worker/$($EventContext.WorkerId)"] = $Resource
+    })
+    $Context.On('task:before', {
+      param($EventContext)
+      $Probe = $EventContext.Storage['FrameworkProbe']
+      if (-not [object]::ReferenceEquals($EventContext.Registry, $Probe.Registry)) { throw 'Task received another registry.' }
+      $EventContext.Items.Scope = $EventContext.Scope
+      $Resource = [IO.MemoryStream]::new()
+      $EventContext.Scope.Own($Resource)
+      $Probe.Resources["task/$($EventContext.TaskName)"] = $Resource
+      $Probe.Events["before/$($EventContext.TaskName)"] = [string]$EventContext.WorkerId
+      if ($EventContext.Preference.ProbeScenario -eq 'Timeout' -and $EventContext.TaskName -eq 'Alpha') {
+        Start-Sleep -Seconds 30
+      }
+    })
+    $Context.On('task:after', {
+      param($EventContext)
+      $Probe = $EventContext.Storage['FrameworkProbe']
+      if (-not [object]::ReferenceEquals($EventContext.Scope, $EventContext.Items.Scope) -or
+          -not $Probe.Resources["task/$($EventContext.TaskName)"].CanRead) { throw 'Task context changed before AfterTask.' }
+      $Probe.Events["after/$($EventContext.TaskName)"] = if ($EventContext.InvocationError) { $EventContext.InvocationError.Exception.Message } else { 'ok' }
+    })
+    $Context.On('worker:stopping', {
+      param($EventContext)
+      $Probe = $EventContext.Storage['FrameworkProbe']
+      if ($null -ne $Global:DumplingsSessionStorage['TaskScope']) {
+        throw 'Task session state survived into worker cleanup.'
+      }
+      foreach ($Entry in $Probe.Events.GetEnumerator()) {
+        if ($Entry.Key -like 'before/*' -and $Entry.Value -eq [string]$EventContext.WorkerId) {
+          $Name = $Entry.Key.Substring('before/'.Length)
+          if ($Probe.Resources["task/$Name"].CanRead -or $Probe.Resources["service/$($Name.ToLowerInvariant())"]?.CanRead) {
+            throw "Task resources for $Name survived into worker cleanup."
+          }
+        }
+      }
+      $Probe.Events["worker-stop/$($EventContext.WorkerId)"] = [string]($Probe.Resources["worker/$($EventContext.WorkerId)"].CanRead -and $Probe.Resources['run'].CanRead)
+    })
+  }
 }
 '@
-      RunnerStopping         = @'
-$Probe.Events['stop'] = $Context.StopReason
-$Probe.Events['run-open-at-stop'] = [string]$Probe.Resources['run'].CanRead
-$Probe.Events['open-workers-at-stop'] = [string]@($Probe.Resources.GetEnumerator() | Where-Object { $_.Key -like 'worker/*' -and $_.Value.CanRead }).Count
-if ($Probe.Resources.ContainsKey('task/Alpha')) {
-  $Probe.Events['alpha-open-at-stop'] = [string]$Probe.Resources['task/Alpha'].CanRead
-}
-$Probe.States = $Context.TaskStates
-'@
-    }
-    Set-RunnerFixtureDescriptor -Directory $Module -Hooks $Hooks.Keys
-    foreach ($Hook in $Hooks.Keys) {
-      Set-Content (Join-Path $Module 'Hooks' "$Hook.ps1") ('param($Context)' + "`n" + '$Probe = $Context.Storage["FrameworkProbe"]' + "`n" + $Hooks[$Hook])
-    }
 
     $TaskNames = if ($Scenario -eq 'Timeout') { 'Alpha', 'Beta' } else { 'Alpha', 'Beta', 'ZCustom' }
     foreach ($Name in $TaskNames) {
@@ -225,17 +272,19 @@ $Probe.States = $Context.TaskStates
       if ($Scenario -eq 'Timeout' -and $Name -eq 'Beta') { $Config += "`nDependsOn: Alpha" }
       if ($Name -eq 'ZCustom') {
         $Script = @'
+param($Context)
 $Global:DumplingsStorage['FrameworkProbe'].Events['custom'] = 'ran'
-'custom-script'
+$Context.Result = 'custom-script'
 '@
       } else {
         $Channel = $Name.ToLowerInvariant()
         $Config += "`nChannel: $Channel"
         $Script = @"
+param(`$Context)
 `$Probe = `$Global:DumplingsStorage['FrameworkProbe']
 `$SvcScript = `$Probe.Registry.Resolve('probe-script', 'default')
 `$Http = `$Probe.Registry.Resolve('http', 'offline')
-& `$SvcScript -Channel '$Channel' -HttpClient `$Http -Scope `$Global:DumplingsSessionStorage.TaskScope
+`$Context.Result = & `$SvcScript -Channel '$Channel' -HttpClient `$Http -Scope `$Global:DumplingsSessionStorage.TaskScope
 "@
       }
       Set-Content (Join-Path $TaskPath 'Config.yaml') $Config
@@ -262,7 +311,6 @@ $Probe = $Global:DumplingsStorage['FrameworkProbe']
 $BeforeCallerDisposal = @{}
 foreach ($Entry in $Probe.Resources.GetEnumerator()) { $BeforeCallerDisposal[$Entry.Key] = $Entry.Value.CanRead }
 $Results = @($Tasks | Select-Object Name, Result, InvocationSucceeded)
-foreach ($Task in $Tasks) { $Task.Dispose() }
 $StillOpen = @($Probe.Resources.GetEnumerator() | Where-Object { $_.Value.CanRead } | ForEach-Object Key)
 @{
   Failure = $Failure; Events = $Probe.Events; States = $Probe.States; Tasks = $Results
@@ -364,7 +412,8 @@ Describe 'Framework runner integration' {
     $Events['run-open-at-stop'] | Should -Be 'True'
     $Events['open-workers-at-stop'] | Should -Be '0'
     foreach ($Name in 'Alpha', 'Beta', 'ZCustom') {
-      $Result.BeforeCallerDisposal["model/$Name"] | Should -Be $PassThru
+      # Provider tasks always return detached snapshots after Core disposes ArtifactOwner.
+      $Result.BeforeCallerDisposal["model/$Name"] | Should -BeFalse
     }
     @($Result.BeforeCallerDisposal.GetEnumerator() | Where-Object { $_.Key -notlike 'model/*' -and $_.Value }).Count | Should -Be 0
     $Result.StillOpen | Should -BeNullOrEmpty
@@ -411,13 +460,37 @@ Describe 'Installed plugin runner integration' {
 
       $Stage = Join-Path $Root 'Stage [offline]'
       $Modules = Join-Path $Stage 'Plugins'
+      $null = [IO.Directory]::CreateDirectory((Join-Path $Modules 'Z.Host'))
+      $null = [IO.Directory]::CreateDirectory((Join-Path $Modules 'A.Host'))
       $null = [IO.Directory]::CreateDirectory((Join-Path $Modules 'Z.Dependency'))
       $null = [IO.Directory]::CreateDirectory((Join-Path $Modules 'A.Task'))
-      $Phases = 'RunnerStarting', 'WorkerStarting', 'BeforeTask', 'AfterTask', 'WorkerStopping', 'RunnerStopping'
-      Set-RunnerFixtureDescriptor -Directory (Join-Path $Modules 'Z.Dependency') -Hooks $Phases -Modules "@('Probe.psm1')"
-      Set-RunnerFixtureDescriptor -Directory (Join-Path $Modules 'A.Task') -Hooks $Phases -Dependencies "@('Z.Dependency')" -Runtime
-      Set-Content -LiteralPath (Join-Path $Root 'Runner.yaml') "- { id: installed, name: 'core:plugin-store', config: { path: 'Stage [offline]' } }`n- { name: A.Task }"
+      Set-RunnerFixtureDescriptor -Directory (Join-Path $Modules 'Z.Host') -Runtime -Activation 'Host' -NoInitialize
+      Set-RunnerFixtureDescriptor -Directory (Join-Path $Modules 'A.Host') -Dependencies "@('Z.Host')" -Runtime -Activation 'Host' -NoInitialize
+      Set-RunnerFixtureDescriptor -Directory (Join-Path $Modules 'Z.Dependency') -Modules "@('Probe.psm1')" -Runtime
+      Set-RunnerFixtureDescriptor -Directory (Join-Path $Modules 'A.Task') -Dependencies "@('Z.Dependency')" -Runtime
+      Set-Content -LiteralPath (Join-Path $Root 'Runner.yaml') "- { id: installed, name: 'core:plugin-store', config: { path: 'Stage [offline]' } }`n- { name: Z.Host }`n- { name: A.Host }`n- { name: Z.Dependency }`n- { name: A.Task }"
       Set-Content -LiteralPath (Join-Path $Stage 'Import-Plugins.ps1') 'throw "Unexpected store importer"'
+      Set-Content -LiteralPath (Join-Path $Modules 'Z.Host' 'Runtime.ps1') @'
+@{
+  Provides = @('fixture.host-base')
+  Apply = {
+    param($Context)
+    $Context.Provide('fixture.host-base', 'ready')
+    $Context.On('runner:starting', { param($EventContext) Add-Content -LiteralPath (Join-Path $EventContext.OutputPath 'coordinator.txt') 'RunnerStarting/Z.Dependency' })
+    $Context.On('runner:stopping', { param($EventContext) Add-Content -LiteralPath (Join-Path $EventContext.OutputPath 'coordinator.txt') 'RunnerStopping/Z.Dependency' })
+  }
+}
+'@
+      Set-Content -LiteralPath (Join-Path $Modules 'A.Host' 'Runtime.ps1') @'
+@{
+  Requires = @{ 'fixture.host-base' = $null }
+  Apply = {
+    param($Context)
+    $Context.On('runner:starting', { param($EventContext) Add-Content -LiteralPath (Join-Path $EventContext.OutputPath 'coordinator.txt') 'RunnerStarting/A.Task' })
+    $Context.On('runner:stopping', { param($EventContext) Add-Content -LiteralPath (Join-Path $EventContext.OutputPath 'coordinator.txt') 'RunnerStopping/A.Task' })
+  }
+}
+'@
       Set-Content -LiteralPath (Join-Path $Modules 'Z.Dependency' 'Initialize.ps1') @'
 if (!(Get-Command 'Synchronization\Use-Mutex' -ListImported -ErrorAction SilentlyContinue)) {
   throw 'Core synchronization was not available before plugin initialization.'
@@ -429,48 +502,83 @@ Add-Content -LiteralPath (Join-Path $Global:DumplingsOutput ($Global:DumplingsLo
 function Get-StageProbeValue { 'staged dependency' }
 Export-ModuleMember -Function Get-StageProbeValue
 '@
+      Set-Content -LiteralPath (Join-Path $Modules 'Z.Dependency' 'Runtime.ps1') @'
+@{
+  Provides = @('fixture.dep')
+  Apply = {
+    param($Context)
+    $Context.Provide('fixture.dep', 'ready')
+    $Context.On('worker:starting', {
+      param($EventContext)
+      if ($EventContext.PluginRegistry.Resolve('fixture.stage', 'A.Task') -cne 'test-stage') { throw 'Hook is missing the fixture capability.' }
+      Add-Content -LiteralPath (Join-Path $EventContext.OutputPath "$($EventContext.WorkerName).txt") 'WorkerStarting/Z.Dependency'
+    })
+    $Context.On('task:before', {
+      param($EventContext)
+      if ($EventContext.PluginRegistry.Resolve('fixture.stage', 'A.Task') -cne 'test-stage') { throw 'Hook is missing the fixture capability.' }
+      Add-Content -LiteralPath (Join-Path $EventContext.OutputPath "$($EventContext.WorkerName).txt") 'BeforeTask/Z.Dependency'
+    })
+    $Context.On('task:after', {
+      param($EventContext)
+      Add-Content -LiteralPath (Join-Path $EventContext.OutputPath "$($EventContext.WorkerName).txt") 'AfterTask/Z.Dependency'
+    })
+    $Context.On('worker:stopping', {
+      param($EventContext)
+      Add-Content -LiteralPath (Join-Path $EventContext.OutputPath "$($EventContext.WorkerName).txt") 'WorkerStopping/Z.Dependency'
+    })
+  }
+}
+'@
       Set-Content -LiteralPath (Join-Path $Modules 'A.Task' 'Runtime.ps1') @'
 @{
+  Requires = @{ 'fixture.dep' = $null }
   Provides = @('fixture.stage')
   Apply = {
     param($Context)
     Add-Content -LiteralPath (Join-Path $Global:DumplingsOutput ($Global:DumplingsLogIdentifier[0] + '.txt')) 'Apply/A.Task'
     $Context.Provide('fixture.stage', 'test-stage')
+    $Context.On('worker:starting', {
+      param($EventContext)
+      if ($EventContext.PluginRegistry.Resolve('fixture.stage', 'A.Task') -cne 'test-stage') { throw 'Hook is missing the fixture capability.' }
+      Add-Content -LiteralPath (Join-Path $EventContext.OutputPath "$($EventContext.WorkerName).txt") 'WorkerStarting/A.Task'
+    })
+    $Context.On('task:before', {
+      param($EventContext)
+      if ($EventContext.PluginRegistry.Resolve('fixture.stage', 'A.Task') -cne 'test-stage') { throw 'Hook is missing the fixture capability.' }
+      Add-Content -LiteralPath (Join-Path $EventContext.OutputPath "$($EventContext.WorkerName).txt") 'BeforeTask/A.Task'
+    })
+    $Context.On('task:after', {
+      param($EventContext)
+      Add-Content -LiteralPath (Join-Path $EventContext.OutputPath "$($EventContext.WorkerName).txt") 'AfterTask/A.Task'
+    })
+    $Context.On('worker:stopping', {
+      param($EventContext)
+      Add-Content -LiteralPath (Join-Path $EventContext.OutputPath "$($EventContext.WorkerName).txt") 'WorkerStopping/A.Task'
+    })
   }
 }
 '@
       Set-Content -LiteralPath (Join-Path $Modules 'A.Task' 'Initialize.ps1') @'
 if ((Get-StageProbeValue) -cne 'staged dependency') { throw 'Dependency was not imported first.' }
 Add-Content -LiteralPath (Join-Path $Global:DumplingsOutput ($Global:DumplingsLogIdentifier[0] + '.txt')) 'Import/A.Task'
-class StageProbeTask {
-  [string]$Path
-  [bool]$InvocationSucceeded
-  [bool]$InvocationSkipped
-  [string]$Result
-  StageProbeTask([Collections.IDictionary]$Properties) { $this.Path = $Properties.Path }
-  [void] Invoke() {
-    $this.Result = & (Join-Path $this.Path 'Script.ps1')
-    $this.InvocationSucceeded = $true
+if (Get-Command Register-DumplingsTaskProvider -ErrorAction Ignore) {
+  Register-DumplingsTaskProvider -Name StageProbeTask -Create {
+    param([Collections.IDictionary]$Properties)
+    @{
+      Name                = $Properties.Name
+      Path                = $Properties.Path
+      Config              = $Properties.Config
+      ScriptPath          = Join-Path $Properties.Path 'Script.ps1'
+      InvocationSucceeded = $false
+      InvocationSkipped   = $false
+      Result              = $null
+    }
+  } -Snapshot {
+    param($Task)
+    @{ Result = $Task.Result }
   }
-  [void] Dispose() {}
 }
 '@
-
-      $HookScript = @'
-param($Context)
-$Id = Split-Path (Split-Path $PSScriptRoot -Parent) -Leaf
-$Trace = if ($Context.Contains('WorkerName')) { $Context.WorkerName } else { 'coordinator' }
-if ($Context.Contains('WorkerName') -and
-    $Context.PluginRegistry.Resolve('fixture.stage', 'A.Task') -cne 'test-stage') { throw 'Hook is missing the fixture capability.' }
-Add-Content -LiteralPath (Join-Path $Context.OutputPath "$Trace.txt") "$($Context.HookName)/$Id"
-'@
-      foreach ($Id in 'Z.Dependency', 'A.Task') {
-        $HookPath = Join-Path $Modules $Id 'Hooks'
-        $null = [IO.Directory]::CreateDirectory($HookPath)
-        foreach ($Phase in $Phases) {
-          Set-Content -LiteralPath (Join-Path $HookPath "$Phase.ps1") $HookScript
-        }
-      }
 
       # A legacy copy and unlisted or nested staged hooks must never run.
       foreach ($PoisonedModule in (Join-Path $Root 'Modules' 'Legacy'), (Join-Path $Modules 'Unlisted'), (Join-Path $Modules 'A.Task' 'Nested')) {
@@ -483,12 +591,13 @@ Add-Content -LiteralPath (Join-Path $Context.OutputPath "$Trace.txt") "$($Contex
       $null = [IO.Directory]::CreateDirectory($TaskPath)
       Set-Content -LiteralPath (Join-Path $TaskPath 'Config.yaml') 'Type: StageProbeTask'
       Set-Content -LiteralPath (Join-Path $TaskPath 'Script.ps1') @'
+param($Context)
 Add-Content -LiteralPath (Join-Path $Global:DumplingsOutput ($Global:DumplingsLogIdentifier[0] + '.txt')) 'Invoke'
 if ($Global:DumplingsSessionStorage.PluginRegistry.Resolve('fixture.stage', 'A.Task') -cne 'test-stage') {
   throw 'Task is missing the fixture capability.'
 }
 if ($Global:DumplingsPreference['FailProbe']) { throw 'Expected staged task failure.' }
-Get-StageProbeValue
+$Context.Result = Get-StageProbeValue
 '@
       $Stage
     }
@@ -541,7 +650,7 @@ ConvertTo-Json -InputObject $Tasks | Set-Content result.json
     # PowerShell treats brackets in a RequiredModules path as wildcards.
     Rename-Item -LiteralPath $Stage -NewName 'Stage modules'
     $Stage = Join-Path $Root 'Stage modules'
-    Set-Content -LiteralPath (Join-Path $Root 'Runner.yaml') "- { id: installed, name: 'core:plugin-store', config: { path: 'Stage modules' } }`n- { name: A.Task }"
+    Set-Content -LiteralPath (Join-Path $Root 'Runner.yaml') "- { id: installed, name: 'core:plugin-store', config: { path: 'Stage modules' } }`n- { name: Z.Dependency }`n- { name: A.Task }"
     $Dependency = [IO.Directory]::CreateDirectory((Join-Path $Stage 'Plugins/Z.Dependency/Shared')).FullName
     $Consumer = [IO.Directory]::CreateDirectory((Join-Path $Stage 'Plugins/A.Task/Shared')).FullName
     $DependencyManifest = Join-Path $Dependency 'Shared.psd1'

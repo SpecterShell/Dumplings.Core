@@ -8,7 +8,6 @@ BeforeAll {
   Import-Module (Join-Path $Script:CoreRoot 'Libraries/Framework.psm1') -Force -ErrorAction Stop
   Import-Module (Join-Path $Script:CoreRoot 'Libraries/PluginRuntime.psm1') -Force -ErrorAction Stop
   Import-Module (Join-Path $Script:CoreRoot 'Libraries/PluginStore.psm1') -Force -ErrorAction Stop
-  Import-Module (Join-Path $Script:CoreRoot 'Libraries/ModuleHooks.psm1') -Force -ErrorAction Stop
   Import-Module (Join-Path $Script:CoreRoot 'Libraries/TaskProviders.psm1') -Force -ErrorAction Stop
 }
 
@@ -209,7 +208,7 @@ namespace Dumplings.Core.Tests
     }
   }
 
-  It 'completes New-DumplingsProviderTask -Name from active task providers and Invoke-DumplingsModuleHook -Name with tooltips' {
+  It 'completes New-DumplingsProviderTask -Name from active task providers' {
     Initialize-DumplingsTaskProviders
     try {
       Register-DumplingsTaskProvider -Name 'CustomDemoTask' -Create { param($p) $p }
@@ -219,12 +218,6 @@ namespace Dumplings.Core.Tests
     } finally {
       Clear-DumplingsTaskProviders
     }
-
-    $HookCmd = 'Invoke-DumplingsModuleHook -Name Runner'
-    $HookMatches = (TabExpansion2 -inputScript $HookCmd -cursorColumn $HookCmd.Length).CompletionMatches
-    @($HookMatches.CompletionText) | Should -Contain 'RunnerStarting'
-    @($HookMatches.CompletionText) | Should -Contain 'RunnerStopping'
-    (@($HookMatches | Where-Object CompletionText -EQ 'RunnerStopping')[0].ToolTip) | Should -Match 'reverse order'
   }
 }
 

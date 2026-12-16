@@ -4,7 +4,6 @@
 Import-Module (Join-Path $PSScriptRoot 'PluginLayout.psm1') -Scope Local -ErrorAction Stop
 Import-Module (Join-Path $PSScriptRoot 'PluginPreset.psm1') -Scope Local -ErrorAction Stop
 Import-Module (Join-Path $PSScriptRoot 'Execution.psm1') -Scope Local -ErrorAction Stop
-Import-Module (Join-Path $PSScriptRoot 'ModuleHooks.psm1') -Scope Local -ErrorAction Stop
 Import-Module (Join-Path $PSScriptRoot 'Completion.psm1') -Scope Local -ErrorAction Stop
 
 function Read-PluginConfigurationDocument {
@@ -51,7 +50,6 @@ function Add-PluginStoreEntry {
       Defaults     = $Definition['Defaults']
       ConfigSchema = $Definition['ConfigSchema']
       Metadata     = $Definition['Metadata']
-      Hooks        = $Definition['Hooks']
       Activation   = ($Definition['Activation'] ?? 'Eager')
     })
 }
@@ -132,7 +130,6 @@ function Export-DumplingsPluginStore {
     $Owner = $Catalog[$Id]
     $EntryFiles = @($Owner.Modules) + @('README.md', 'LICENSE')
     foreach ($Field in 'Initialize', 'Runtime', 'Defaults', 'ConfigSchema') { if ($Owner[$Field]) { $EntryFiles += $Owner[$Field] } }
-    $EntryFiles += @($Owner.Hooks | ForEach-Object { "Hooks/$_.ps1" })
     foreach ($Required in $EntryFiles) {
       if (!(Test-Path -LiteralPath (Join-Path $Owner.Directory $Required) -PathType Leaf)) { throw "Plugin '$Id' is missing '$Required'." }
     }
@@ -289,8 +286,8 @@ function Resolve-PluginLoadEntry {
         if ($PSVersionTable.PSVersion -lt [version]$Plugin.Metadata.PowerShellVersion) {
           throw "Plugin '$Id' requires PowerShell $($Plugin.Metadata.PowerShellVersion) or later."
         }
-        foreach ($Required in @('README.md', 'LICENSE') + @($Plugin.Hooks | ForEach-Object { "Hooks/$_.ps1" })) {
-          $null = Resolve-PluginStoreEntryPoint -Plugin $Plugin -Path $Required -Extension @('.md', '', '.ps1')
+        foreach ($Required in @('README.md', 'LICENSE')) {
+          $null = Resolve-PluginStoreEntryPoint -Plugin $Plugin -Path $Required -Extension @('.md', '')
         }
       }
       $DefaultsPath = if ($Plugin.Defaults) { Resolve-PluginStoreEntryPoint -Plugin $Plugin -Path $Plugin.Defaults -Extension '.psd1' }
@@ -307,7 +304,6 @@ function Resolve-PluginLoadEntry {
         Id           = $Id
         Directory    = $Plugin.Directory
         Metadata     = $Plugin.Metadata
-        Hooks        = $Plugin.Hooks
         Activation   = $EffectiveActivation[$Id]
         Requires     = @($Plugin.Requires)
         Initialize   = if ($Plugin.Initialize) { Resolve-PluginStoreEntryPoint -Plugin $Plugin -Path $Plugin.Initialize -Extension '.ps1' }
@@ -366,10 +362,11 @@ function Resolve-DumplingsTaskConfiguration {
       })
     if ($Defaults.Count -gt 1) { throw "Multiple task-provider defaults match the legacy task in '$EffectiveLabel'. Select a row by ID." }
     if (!$Defaults.Count) {
-      if ($RootOnly -and $Plan -and $Plan.Catalog -and -not [string]::IsNullOrWhiteSpace($TaskType)) {
+      if ($Plan -and $Plan.Catalog -and -not [string]::IsNullOrWhiteSpace($TaskType)) {
         $CatalogMatch = @($Plan.Catalog.get_Values() | Where-Object { $_.Metadata -and $_.Metadata.Contains('TaskType') -and $_.Metadata.TaskType -eq $TaskType })
         if ($CatalogMatch.Count -gt 0) {
-          throw "Dynamic task '$EffectiveLabel' requests task type '$TaskType' which is not enabled in the root preset's task defaults."
+          $KindLabel = if ($RootOnly) { "Dynamic task '$EffectiveLabel'" } else { "Task '$EffectiveLabel'" }
+          throw "$KindLabel requests task type '$TaskType' which is not enabled in the root preset's task defaults."
         }
       }
       return @{ Config = $MapCopy; TaskPreset = $null }
@@ -436,7 +433,6 @@ function Resolve-DumplingsTaskConfiguration {
       Instances = $Instances
       Groups    = $Groups
       HiddenIds = $HiddenIds.ToArray()
-      HookPlan  = $null
     }
   }
 }
@@ -483,26 +479,6 @@ function Add-DumplingsTaskPluginSelection {
     [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
   }
   $Entries = @(Resolve-PluginLoadEntry -Catalog $Plan.Catalog -Selection ($RootOwners + @($Owners)) -RuntimeOwner $RuntimeOwners -TaskOwner ($TaskOwners + @($Plan.TaskDefaults.get_Values() | ForEach-Object Name)) -DefaultsCache $DefaultsCache)
-  # Share path-only hook plans across tasks that select the same extra owners.
-  $HookPlans = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
-  foreach ($Preset in $TaskPreset) {
-    $Extra = @($Preset.Instances.get_Values() | ForEach-Object Owner | Where-Object { $_ -cnotin $RootOwners } | Sort-Object -CaseSensitive -Unique)
-    if (!$Extra.Count) { continue }
-    $Key = $Extra -join ','
-    if (!$HookPlans.ContainsKey($Key)) {
-      $Closure = @(Get-DumplingsPluginOrder -Definition $Plan.Catalog -Plugin $Extra)
-      $Directories = @(foreach ($Entry in $Entries) {
-          if ($Entry.Id -cin $RootOwners) { $Entry.Directory; continue }
-          if ($Entry.Id -cnotin $Closure) { continue }
-          if (@($Entry.Hooks | Where-Object { $_ -cnotin 'BeforeTask', 'AfterTask', 'TaskCompleted' }).Count) {
-            throw "Plugin '$($Entry.Id)' has runner or worker hooks and must also be selected in the root preset."
-          }
-          $Entry.Directory
-        })
-      $HookPlans[$Key] = ModuleHooks\Get-DumplingsModuleHookPlan -ModuleDirectory $Directories
-    }
-    $Preset.HookPlan = $HookPlans[$Key]
-  }
   # Worker imports are shared. Root lifecycle hooks remain restricted to root owners.
   [pscustomobject]@{
     PresetPath    = $Plan.PresetPath

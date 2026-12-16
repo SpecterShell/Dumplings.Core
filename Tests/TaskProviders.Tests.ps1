@@ -16,8 +16,7 @@ Describe 'Core worker task providers' -Tag Offline {
       param ([string]$Root, [switch]$NestedStore)
 
       $Module = if ($NestedStore) { Join-Path $Root 'Stage/Plugins/Task.Fixture' } else { Join-Path $Root 'Modules/Task.Fixture' }
-      $Hooks = Join-Path $Module 'Hooks'
-      $null = New-Item -ItemType Directory -Path $Hooks -Force
+      $null = New-Item -ItemType Directory -Path $Module -Force
       Set-Content -LiteralPath "$Module/README.md" 'Offline task provider fixture'
       Set-Content -LiteralPath "$Module/LICENSE" 'Apache-2.0'
       Set-Content -LiteralPath "$Module/Plugin.psd1" @'
@@ -30,7 +29,7 @@ Describe 'Core worker task providers' -Tag Offline {
   Dependencies = @()
   Modules = @()
   Initialize = 'Initialize.ps1'
-  Hooks = @('RunnerStarting', 'BeforeTask', 'AfterTask', 'BeforeForcedWorkerStop', 'RunnerStopping')
+  Runtime = 'Runtime.ps1'
 }
 '@
       $Store = if ($NestedStore) { 'Stage' } else { 'Modules' }
@@ -40,38 +39,44 @@ class SimpleTask {
   SimpleTask([Collections.IDictionary]$Properties) { throw 'Built-in task tried the legacy class.' }
 }
 
-Register-DumplingsTaskProvider -Name PackageTask -Create {
-  param([Collections.IDictionary]$Properties)
-  if ($args.Count -or ($Properties.get_Keys() | Sort-Object) -join ',' -cne 'Config,Name,Path') {
-    throw 'The factory did not receive exactly one properties dictionary.'
-  }
-  $Files = [ordered]@{}
-  [pscustomobject]@{
-    Name = $Properties.Name; Path = $Properties.Path; Config = $Properties.Config
-    ScriptPath = Join-Path $Properties.Path 'Script.ps1'
-    InvocationSucceeded = $false; InvocationSkipped = $false
-    LastState = @{ Version = '1.0' }; CurrentState = [ordered]@{}
-    Status = [Collections.Generic.List[string]]::new(); Logs = [Collections.Generic.List[string]]::new()
-    InstallerFiles = $Files; ArtifactOwner = [CoreTaskProviderFixtureOwner]::new($Files)
-  }
-}
-
-if (!$Global:DumplingsPreference['MissingProvider']) {
-  Register-DumplingsTaskProvider -Name SimpleTask -Create {
+if (Get-Command Register-DumplingsTaskProvider -ErrorAction Ignore) {
+  Register-DumplingsTaskProvider -Name PackageTask -Create {
     param([Collections.IDictionary]$Properties)
-    @{
+    if ($args.Count -or ($Properties.get_Keys() | Sort-Object) -join ',' -cne 'Config,Name,Path') {
+      throw 'The factory did not receive exactly one properties dictionary.'
+    }
+    $Files = [ordered]@{}
+    [pscustomobject]@{
       Name = $Properties.Name; Path = $Properties.Path; Config = $Properties.Config
       ScriptPath = Join-Path $Properties.Path 'Script.ps1'
       InvocationSucceeded = $false; InvocationSkipped = $false
+      LastState = @{ Version = '1.0' }; CurrentState = [ordered]@{}
+      Status = [Collections.Generic.List[string]]::new(); Logs = [Collections.Generic.List[string]]::new()
+      InstallerFiles = $Files; ArtifactOwner = [CoreTaskProviderFixtureOwner]::new($Files)
+    }
+  }
+
+  if (!$Global:DumplingsPreference['MissingProvider']) {
+    Register-DumplingsTaskProvider -Name SimpleTask -Create {
+      param([Collections.IDictionary]$Properties)
+      @{
+        Name = $Properties.Name; Path = $Properties.Path; Config = $Properties.Config
+        ScriptPath = Join-Path $Properties.Path 'Script.ps1'
+        InvocationSucceeded = $false; InvocationSkipped = $false
+      }
     }
   }
 }
 '@
-      Set-Content -LiteralPath "$Hooks/RunnerStarting.ps1" @'
-param($Context)
-if (Get-Command Register-DumplingsTaskProvider -ErrorAction Ignore) { throw 'Worker registration leaked to the coordinator.' }
-if (-not ('CoreTaskProviderFixtureOwner' -as [type])) {
-  Add-Type -TypeDefinition @"
+      Set-Content -LiteralPath "$Module/Runtime.ps1" @'
+@{
+  Apply = {
+    param($Context, $Config)
+    $Context.On('runner:starting', {
+      param($EventContext)
+      if (Get-Command Register-DumplingsTaskProvider -ErrorAction Ignore) { throw 'Worker registration leaked to the coordinator.' }
+      if (-not ('CoreTaskProviderFixtureOwner' -as [type])) {
+        Add-Type -TypeDefinition @"
 using System;
 using System.Collections;
 using System.IO;
@@ -81,40 +86,43 @@ public sealed class CoreTaskProviderFixtureOwner : IDisposable {
   public void Dispose() { foreach (object path in files.Values) File.Delete(path.ToString()); }
 }
 "@
+      }
+    })
+    $Context.On('task:before', {
+      param($EventContext)
+      if ($EventContext.TaskName -eq 'Skip') { return }
+      if (-not [object]::ReferenceEquals($Global:DumplingsSessionStorage.TaskScope, $EventContext.Scope)) { throw 'Missing task scope.' }
+      if ($EventContext.Task.Config['FailBefore']) {
+        $Path = Join-Path $EventContext.Task.Path 'artifact.bin'
+        [IO.File]::WriteAllText($Path, 'hook-owned fixture')
+        $EventContext.Task.InstallerFiles['fixture'] = $Path
+        throw 'Expected before-task failure.'
+      }
+    })
+    $Context.On('task:after', {
+      param($EventContext)
+      $Path = Join-Path $EventContext.Task.Path 'artifact.bin'
+      $ErrorMessage = if ($EventContext.InvocationError) { $EventContext.InvocationError.Exception.Message }
+      [ordered]@{
+        ArtifactOpen = Test-Path -LiteralPath $Path
+        Error = $ErrorMessage
+      } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $EventContext.Task.Path 'after.json')
+    })
+    $Context.On('worker:before-forced-stop', {
+      param($EventContext)
+      (Test-Path -LiteralPath (Join-Path $EventContext.RootPath 'Tasks/Timeout/artifact.bin')) | Set-Content -LiteralPath (Join-Path $EventContext.OutputPath 'forced.txt')
+    })
+    $Context.On('runner:stopping', {
+      param($EventContext)
+      if (Get-Command Register-DumplingsTaskProvider -ErrorAction Ignore) { throw 'Worker registration leaked after shutdown.' }
+      @{
+        States = $EventContext.TaskStates; StopReason = $EventContext.StopReason
+        ArtifactOpen = Test-Path -LiteralPath (Join-Path $EventContext.RootPath 'Tasks/Timeout/artifact.bin')
+        AfterTaskRan = Test-Path -LiteralPath (Join-Path $EventContext.RootPath 'Tasks/Timeout/after.json')
+      } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $EventContext.OutputPath 'summary.json')
+    })
+  }
 }
-'@
-      Set-Content -LiteralPath "$Hooks/BeforeTask.ps1" @'
-param($Context)
-if ($Context.TaskName -eq 'Skip') { return }
-if (-not [object]::ReferenceEquals($Global:DumplingsSessionStorage.TaskScope, $Context.Scope)) { throw 'Missing task scope.' }
-if ($Context.Task.Config.FailBefore) {
-  $Path = Join-Path $Context.Task.Path 'artifact.bin'
-  [IO.File]::WriteAllText($Path, 'hook-owned fixture')
-  $Context.Task.InstallerFiles['fixture'] = $Path
-  throw 'Expected before-task failure.'
-}
-'@
-      Set-Content -LiteralPath "$Hooks/AfterTask.ps1" @'
-param($Context)
-$Path = Join-Path $Context.Task.Path 'artifact.bin'
-$ErrorMessage = if ($Context.InvocationError) { $Context.InvocationError.Exception.Message }
-[ordered]@{
-  ArtifactOpen = Test-Path -LiteralPath $Path
-  Error = $ErrorMessage
-} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Context.Task.Path 'after.json')
-'@
-      Set-Content -LiteralPath "$Hooks/BeforeForcedWorkerStop.ps1" @'
-param($Context)
-(Test-Path -LiteralPath (Join-Path $Context.RootPath 'Tasks/Timeout/artifact.bin')) | Set-Content -LiteralPath (Join-Path $Context.OutputPath 'forced.txt')
-'@
-      Set-Content -LiteralPath "$Hooks/RunnerStopping.ps1" @'
-param($Context)
-if (Get-Command Register-DumplingsTaskProvider -ErrorAction Ignore) { throw 'Worker registration leaked after shutdown.' }
-@{
-  States = $Context.TaskStates; StopReason = $Context.StopReason
-  ArtifactOpen = Test-Path -LiteralPath (Join-Path $Context.RootPath 'Tasks/Timeout/artifact.bin')
-  AfterTaskRan = Test-Path -LiteralPath (Join-Path $Context.RootPath 'Tasks/Timeout/after.json')
-} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Context.OutputPath 'summary.json')
 '@
       Set-Content -LiteralPath "$Root/Preference.yaml" "Timeout: 10"
       foreach ($Name in 'Package', 'Failure', 'HookFailure', 'Skip', 'Timeout') {

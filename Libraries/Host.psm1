@@ -2,7 +2,7 @@
 #Requires -Version 7.6
 
 $Script:CoreRootPath = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-foreach ($Library in 'AssemblyCache', 'Synchronization', 'Completion', 'ModuleHooks', 'TaskDependency', 'WorkerState', 'Execution', 'Logging', 'Framework', 'PluginStore', 'PluginPreset', 'PluginRuntime', 'TaskLoop') {
+foreach ($Library in 'AssemblyCache', 'Synchronization', 'Completion', 'TaskDependency', 'WorkerState', 'Execution', 'Logging', 'Framework', 'PluginStore', 'PluginPreset', 'PluginRuntime', 'TaskLoop') {
   Import-Module (Join-Path $PSScriptRoot "$Library.psm1") -Global -ErrorAction Stop
 }
 

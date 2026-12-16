@@ -38,7 +38,7 @@ function Read-DumplingsPluginDescriptor {
   if ($File -isnot [IO.FileInfo] -or $File.Name -cne 'Plugin.psd1') { throw "Expected Plugin.psd1, not '$Path'." }
   $Descriptor = Import-PowerShellDataFile -LiteralPath $File.FullName -ErrorAction Stop
   $Required = @('Id', 'Version', 'Description', 'License', 'PowerShellVersion', 'Dependencies', 'Modules')
-  $Optional = @('Initialize', 'Runtime', 'Defaults', 'ConfigSchema', 'Hooks', 'TaskType', 'Activation')
+  $Optional = @('Initialize', 'Runtime', 'Defaults', 'ConfigSchema', 'TaskType', 'Activation')
   foreach ($Key in $Descriptor.get_Keys()) {
     if ($Key -cnotin ($Required + $Optional)) { throw "Unknown plugin descriptor field '$Key' in '$Path'." }
   }
@@ -61,7 +61,7 @@ function Read-DumplingsPluginDescriptor {
   if (![version]::TryParse($Descriptor.PowerShellVersion, [ref]$MinimumVersion) -or $MinimumVersion -lt [version]'7.6') {
     throw "PowerShellVersion must be at least 7.6 in '$Path'."
   }
-  foreach ($Key in 'Dependencies', 'Modules', 'Hooks') {
+  foreach ($Key in 'Dependencies', 'Modules') {
     if (!$Descriptor.Contains($Key)) { continue }
     if ($Descriptor[$Key] -isnot [array]) { throw "Plugin descriptor '$Key' must be an array in '$Path'." }
     $Comparer = if ($Key -ceq 'Dependencies') { [StringComparer]::Ordinal } else { [StringComparer]::OrdinalIgnoreCase }
@@ -76,10 +76,6 @@ function Read-DumplingsPluginDescriptor {
       if ($Key -ceq 'Modules') {
         $null = Resolve-DumplingsPluginRelativePath -Root $File.DirectoryName -RelativePath $Value
         if ([IO.Path]::GetExtension($Value) -cnotin '.psm1', '.psd1') { throw "Invalid module entry '$Value' in '$Path'." }
-      }
-      if ($Key -ceq 'Hooks' -and $Value -cnotin 'RunnerStarting', 'WorkerStarting', 'BeforeTask', 'AfterTask',
-        'TaskCompleted', 'WorkerStopping', 'BeforeForcedWorkerStop', 'RunnerStopping') {
-        throw "Unknown lifecycle hook '$Value' in '$Path'."
       }
     }
   }
@@ -103,7 +99,7 @@ function Read-DumplingsPluginDescriptor {
   if ($AsLoadDeclaration) {
     $Declaration = @{
       Id = $Descriptor.Id; Requires = $Descriptor.Dependencies; Modules = $Descriptor.Modules
-      Hooks = @($Descriptor['Hooks'] ?? @()); Metadata = $Descriptor
+      Metadata = $Descriptor
       Activation = ($Descriptor['Activation'] ?? 'Eager')
     }
     foreach ($Key in 'Initialize', 'Runtime', 'Defaults', 'ConfigSchema') {

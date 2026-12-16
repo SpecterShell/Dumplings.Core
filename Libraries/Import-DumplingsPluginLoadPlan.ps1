@@ -238,8 +238,8 @@ try {
         throw "Plugin '$($DumplingsImportEntry.Id)' must return exactly one runtime definition."
       }
       $DumplingsImportDefinition = $DumplingsImportDefinitions[0]
-      if ($DumplingsImportEntry.TaskType -and @($DumplingsImportDefinition.get_Keys() | Where-Object { $_ -cne 'Requires' }).Count) {
-        throw "Task-provider runtime '$($DumplingsImportEntry.Id)' may declare only Requires."
+      if ($DumplingsImportEntry.TaskType -and @($DumplingsImportDefinition.get_Keys() | Where-Object { $_ -cnotin 'Requires', 'Apply' }).Count) {
+        throw "Task-provider runtime '$($DumplingsImportEntry.Id)' may declare only Requires and Apply."
       }
       if ($DumplingsImportEntry.Metadata) {
         # The descriptor owns identity and defaults; factories only define service behavior.
@@ -260,7 +260,7 @@ try {
           Config   = $DumplingsImportDefaults
           Provides = ($DumplingsImportDefinition['Provides'] ?? @())
           Requires = ($DumplingsImportDefinition['Requires'] ?? @{})
-          Apply    = if ($DumplingsImportEntry.TaskType) { {} } else { $DumplingsImportDefinition['Apply'] }
+          Apply    = if ($DumplingsImportEntry.TaskType) { $DumplingsImportDefinition['Apply'] ?? {} } else { $DumplingsImportDefinition['Apply'] }
         }
       }
       $DumplingsImportCatalog.Add($DumplingsImportDefinition)

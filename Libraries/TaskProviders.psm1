@@ -114,8 +114,6 @@ function New-DumplingsProviderTask {
     Scoped tasks also receive the read-only Services role map and TaskPreset provenance.
   .PARAMETER Scope
     Invocation resource scope. The artifact owner must support disposal without a runspace.
-  .PARAMETER AllowLegacy
-    Return no context for unregistered custom types so the worker can try a legacy class.
   #>
   [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Creates a context and attaches its owner to the supplied scope.')]
   param (
@@ -131,13 +129,11 @@ function New-DumplingsProviderTask {
       })]
     [string]$Name,
     [Parameter(Mandatory)][Collections.IDictionary]$Properties,
-    [Parameter(Mandatory)]$Scope,
-    [switch]$AllowLegacy
+    [Parameter(Mandatory)]$Scope
   )
   if ($null -eq $Script:TaskProviders) { throw 'The task provider registry is not active.' }
   $Create = $null
   if (!$Script:TaskProviders.TryGetValue($Name, [ref]$Create)) {
-    if ($AllowLegacy -and $Script:TaskProviders.Count -eq 0) { return }
     throw "No task provider registered for '$Name' (task '$($Properties['Name'])'). Load the corresponding task plugin or module."
   }
 
