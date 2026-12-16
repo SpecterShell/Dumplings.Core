@@ -101,7 +101,21 @@ Describe 'Cordis core:include bundle layers and slim Preset.yaml' {
       return
     }
     $Plan = PluginStore\Get-DumplingsPluginLoadPlan -Path $RootPreset
-    $Plan.IncludedFiles.Count | Should -Be 4
+    $Plan.IncludedFiles.Count | Should -BeGreaterOrEqual 4
+    $IncludedNames = @($Plan.IncludedFiles | ForEach-Object { [IO.Path]::GetFileName($_) })
+    foreach ($RequiredBundle in @('core.yaml', 'parsers.yaml', 'gpl-parsers.yaml', 'winget-repository.yaml')) {
+      $IncludedNames | Should -Contain $RequiredBundle
+    }
+    if ($IncludedNames -contains 'winget-publication.yaml') {
+      $Plan.Instances.Contains('winget-publication') | Should -BeTrue
+      $Plan.Instances.Contains('winget-fonts-publication') | Should -BeTrue
+      $TpRow = $Plan.Rows | Where-Object { $_.Id -ceq 'Task.Package' } | Select-Object -First 1
+      $HasPub = $TpRow.Bind.Contains('publish')
+      $HasRec = $TpRow.Bind.Contains('recoveryPublish')
+      ($HasPub -xor $HasRec) | Should -BeTrue -Because "Exactly one of Task.Package.bind.publish (present=$HasPub) or recoveryPublish (present=$HasRec) must be configured when winget-publication.yaml is included."
+      $ActiveRole = if ($HasPub) { 'publish' } else { 'recoveryPublish' }
+      (@($TpRow.Bind[$ActiveRole]) -join ',') | Should -BeExactly 'winget-publication,winget-fonts-publication'
+    }
     $Plan.Instances.Contains('Host.StatusReport') | Should -BeTrue
     $Plan.Instances.Contains('winget-read-chain') | Should -BeTrue
     $Plan.Instances.Contains('Host.Telemetry') | Should -BeTrue
