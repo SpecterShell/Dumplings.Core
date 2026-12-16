@@ -110,11 +110,8 @@ Describe 'Cordis core:include bundle layers and slim Preset.yaml' {
       $Plan.Instances.Contains('winget-publication') | Should -BeTrue
       $Plan.Instances.Contains('winget-fonts-publication') | Should -BeTrue
       $TpRow = $Plan.Rows | Where-Object { $_.Id -ceq 'Task.Package' } | Select-Object -First 1
-      $HasPub = $TpRow.Bind.Contains('publish')
-      $HasRec = $TpRow.Bind.Contains('recoveryPublish')
-      ($HasPub -xor $HasRec) | Should -BeTrue -Because "Exactly one of Task.Package.bind.publish (present=$HasPub) or recoveryPublish (present=$HasRec) must be configured when winget-publication.yaml is included."
-      $ActiveRole = if ($HasPub) { 'publish' } else { 'recoveryPublish' }
-      (@($TpRow.Bind[$ActiveRole]) -join ',') | Should -BeExactly 'winget-publication,winget-fonts-publication'
+      $TpRow.Bind.Contains('publish') | Should -BeTrue -Because 'Task.Package.bind.publish must be configured when winget-publication.yaml is included.'
+      (@($TpRow.Bind['publish']) -join ',') | Should -BeExactly 'winget-publication,winget-fonts-publication'
     }
     $Plan.Instances.Contains('Host.StatusReport') | Should -BeTrue
     $Plan.Instances.Contains('winget-read-chain') | Should -BeTrue
