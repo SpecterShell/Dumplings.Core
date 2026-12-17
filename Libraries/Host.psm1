@@ -304,24 +304,101 @@ function Start-DumplingsHost {
     if ($Global:DumplingsDefaultParameterValues) { $PSDefaultParameterValues = $Global:DumplingsDefaultParameterValues }
 
     if (-not (Test-HostCapability -Runtime $HostRuntime -Capability 'host.secrets')) {
-      $LoadedSecret = $null
-      if (Test-Path -Path Env:\DUMPLINGS_SECRET) {
+      $ParseFallbackSecretYaml = {
+        param([string]$YamlText, [string]$SourceLabel)
+        $ParsedOut = $null
+        $AuthorErr = $null
+        $PriorErrCount = if ($null -ne $global:Error) { $global:Error.Count } else { 0 }
+        $PriorErrTop = if ($PriorErrCount -gt 0) { $global:Error[0] } else { $null }
         try {
-          $LoadedSecret = $Env:DUMPLINGS_SECRET | ConvertFrom-Yaml -Ordered
+          $YamlStreamType = 'YamlDotNet.RepresentationModel.YamlStream' -as [type]
+          if ($null -ne $YamlStreamType) {
+            $Stream = $YamlStreamType::new()
+            $Reader = [IO.StringReader]::new($YamlText)
+            try { $Stream.Load($Reader) } finally { $Reader.Dispose() }
+            if ($Stream.Documents.Count -gt 0 -and $Stream.Documents[0].RootNode -is [YamlDotNet.RepresentationModel.YamlMappingNode]) {
+              $RootNode = [YamlDotNet.RepresentationModel.YamlMappingNode]$Stream.Documents[0].RootNode
+              $AuthorTopMatches = [Collections.Generic.List[object]]::new()
+              foreach ($Entry in $RootNode.Children.GetEnumerator()) {
+                if ($Entry.Key -is [YamlDotNet.RepresentationModel.YamlScalarNode] -and
+                  [string]::Equals([string]$Entry.Key.Value, 'GitHubPullRequestAuthorTokens', [StringComparison]::OrdinalIgnoreCase)) {
+                  $AuthorTopMatches.Add($Entry.Value)
+                }
+              }
+              if ($AuthorTopMatches.Count -gt 1) {
+                $AuthorErr = "Secret 'GitHubPullRequestAuthorTokens' is defined ambiguously."
+              } elseif ($AuthorTopMatches.Count -eq 1 -and $AuthorTopMatches[0] -is [YamlDotNet.RepresentationModel.YamlMappingNode]) {
+                $MapNode = [YamlDotNet.RepresentationModel.YamlMappingNode]$AuthorTopMatches[0]
+                $SeenAuthors = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                foreach ($Sub in $MapNode.Children.GetEnumerator()) {
+                  if ($Sub.Key -isnot [YamlDotNet.RepresentationModel.YamlScalarNode]) {
+                    $AuthorErr = "Secret 'GitHubPullRequestAuthorTokens' contains a malformed author key."
+                    break
+                  }
+                  $SubKey = [string]$Sub.Key.Value
+                  if ([string]::IsNullOrWhiteSpace($SubKey) -or $SubKey -cnotmatch '\A[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?:\[bot\])?\z') {
+                    $AuthorErr = "Secret 'GitHubPullRequestAuthorTokens' contains a malformed author key."
+                    break
+                  }
+                  if (-not $SeenAuthors.Add($SubKey)) {
+                    $AuthorErr = "Secret 'GitHubPullRequestAuthorTokens' contains ambiguous entries for pull request author '$SubKey'."
+                    break
+                  }
+                }
+              }
+            }
+          }
+          $Parsed = $YamlText | ConvertFrom-Yaml -Ordered
+          if ($Parsed -is [Collections.IDictionary]) {
+            $ParsedOut = $Parsed
+            if ($null -ne $AuthorErr) {
+              $ParsedOut['GitHubPullRequestAuthorTokens'] = [pscustomobject]@{ __DumplingsAuthorTokenConfigError = $AuthorErr }
+            }
+          }
+        } catch {
+          Write-Log -Object "Failed to parse secrets from $SourceLabel (invalid YAML syntax or duplicate keys). Assigning an empty hashtable." -Level Warning
+          if (-not [string]::IsNullOrWhiteSpace($YamlText)) {
+            $ParsedOut = [ordered]@{
+              __DumplingsSecretParseError   = [pscustomobject]@{
+                __DumplingsAuthorTokenConfigError = "Secret source $SourceLabel could not be parsed cleanly."
+              }
+              GitHubPullRequestAuthorTokens = [pscustomobject]@{
+                __DumplingsAuthorTokenConfigError = "Secret source $SourceLabel could not be parsed cleanly."
+              }
+            }
+          }
+        } finally {
+          if ($null -ne $global:Error) {
+            while ($global:Error.Count -gt 0) {
+              if ($null -ne $PriorErrTop -and [object]::ReferenceEquals($global:Error[0], $PriorErrTop)) { break }
+              if ($null -eq $PriorErrTop -and $PriorErrCount -gt 0 -and $global:Error.Count -le $PriorErrCount) { break }
+              $global:Error.RemoveAt(0)
+            }
+          }
+        }
+        return $ParsedOut
+      }
+
+      $LoadedSecret = [ordered]@{}
+      if (Test-Path -Path Env:\DUMPLINGS_SECRET) {
+        $EnvParsed = & $ParseFallbackSecretYaml ([string]$Env:DUMPLINGS_SECRET) "environment variable 'DUMPLINGS_SECRET'"
+        if ($EnvParsed -is [Collections.IDictionary]) {
+          $EnvParsed.GetEnumerator() | ForEach-Object -Process { $LoadedSecret[$_.Key] = $_.Value }
+        }
+      }
+      $SecretPath = Join-Path $Global:DumplingsRoot 'Secret.yaml'
+      if (Test-Path -LiteralPath $SecretPath) {
+        $FileText = $null
+        try {
+          $FileText = Get-Content -LiteralPath $SecretPath -Raw
         } catch {
           Write-Log -Object "Failed to load secrets. Assigning an empty hashtable: ${_}" -Level Warning
         }
-      }
-      if (-not $LoadedSecret) { $LoadedSecret = [ordered]@{} }
-      $SecretPath = Join-Path $Global:DumplingsRoot 'Secret.yaml'
-      if (Test-Path -LiteralPath $SecretPath) {
-        try {
-          $Secret = Get-Content -LiteralPath $SecretPath -Raw | ConvertFrom-Yaml -Ordered
-          if ($Secret -and $Secret -is [Collections.IDictionary]) {
+        if ($null -ne $FileText) {
+          $Secret = & $ParseFallbackSecretYaml $FileText "'$SecretPath'"
+          if ($Secret -is [Collections.IDictionary]) {
             $Secret.GetEnumerator() | ForEach-Object -Process { $LoadedSecret[$_.Key] = $_.Value }
           }
-        } catch {
-          Write-Log -Object "Failed to load secrets. Assigning an empty hashtable: ${_}" -Level Warning
         }
       }
       $HostContext.Secret = $LoadedSecret
