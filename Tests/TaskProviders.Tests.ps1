@@ -635,4 +635,372 @@ try {
     (Test-Path -LiteralPath "$Root/Tasks/IndependentOk/ok.txt") | Should -BeTrue
     ([int](Get-Content -LiteralPath "$Root/request-elapsed-ms.txt" -Raw)) | Should -BeLessThan 10000
   }
+
+  It 'rejects an invalid relative ScriptPath even when valid ScriptText is also supplied' {
+    Import-Module (Join-Path $CoreRoot 'Libraries/Logging.psm1') -Global -ErrorAction Stop
+    Import-Module (Join-Path $CoreRoot 'Libraries/TaskProviders.psm1') -Scope Local -ErrorAction Stop
+    Initialize-DumplingsTaskProviders
+    $Scope = [pscustomobject]@{}
+    $Scope | Add-Member -MemberType ScriptMethod -Name Own -Value { param($x) $null = $x }
+    try {
+      Register-DumplingsTaskProvider -Name BadPathTask -Create {
+        param($p)
+        [pscustomobject]@{
+          Name                = $p.Name
+          Path                = $p.Path
+          Config              = $p.Config
+          ScriptPath          = 'relative/script.ps1'
+          ScriptText          = 'param($Context) $null = $Context'
+          InvocationSucceeded = $false
+          InvocationSkipped   = $false
+        }
+      }
+      { New-DumplingsProviderTask -Name BadPathTask -Properties @{ Name = 'BadPath'; Path = $null; Config = @{} } -Scope $Scope } | Should -Throw '*invalid ScriptPath*'
+
+      $DirectTask = [pscustomobject]@{
+        Name                = 'DirectBadPath'
+        Config              = @{}
+        ScriptPath          = 'relative/script.ps1'
+        ScriptText          = 'param($Context) $null = $Context'
+        InvocationSucceeded = $false
+        InvocationSkipped   = $false
+      }
+      { Invoke-DumplingsProviderTask -Task $DirectTask -Preference @{} } | Should -Throw '*invalid ScriptPath*'
+    } finally {
+      Clear-DumplingsTaskProviders
+    }
+  }
+
+  It 'rejects ambiguous providers returning both ScriptPath and ScriptText' {
+    Import-Module (Join-Path $CoreRoot 'Libraries/TaskProviders.psm1') -Scope Local -ErrorAction Stop
+    Initialize-DumplingsTaskProviders
+    $Scope = [pscustomobject]@{}
+    $Scope | Add-Member -MemberType ScriptMethod -Name Own -Value { param($x) $null = $x }
+    $ScriptFile = Join-Path $TestDrive 'both-script.ps1'
+    Set-Content -LiteralPath $ScriptFile -Value 'param($Context) $null = $Context'
+    try {
+      Register-DumplingsTaskProvider -Name BothTask -Create {
+        param($p)
+        [pscustomobject]@{
+          Name                = $p.Name
+          Path                = $p.Path
+          Config              = $p.Config
+          ScriptPath          = $p.Config.ScriptFile
+          ScriptText          = 'param($Context) $null = $Context'
+          InvocationSucceeded = $false
+          InvocationSkipped   = $false
+        }
+      }
+      { New-DumplingsProviderTask -Name BothTask -Properties @{ Name = 'Both'; Path = $null; Config = @{ ScriptFile = $ScriptFile } } -Scope $Scope } | Should -Throw '*not both*'
+    } finally {
+      Clear-DumplingsTaskProviders
+    }
+  }
+
+  It 'dispatches from the pre-validated immutable ExecutionTarget even if task:before mutates ScriptPath' {
+    Import-Module (Join-Path $CoreRoot 'Libraries/Logging.psm1') -Global -ErrorAction Stop
+    Import-Module (Join-Path $CoreRoot 'Libraries/TaskProviders.psm1') -Scope Local -ErrorAction Stop
+    Initialize-DumplingsTaskProviders
+    $Scope = [pscustomobject]@{}
+    $Scope | Add-Member -MemberType ScriptMethod -Name Own -Value { param($x) $null = $x }
+    $Marker = Join-Path $TestDrive 'exec-target-ran.txt'
+    $ScriptFile = Join-Path $TestDrive 'exec-target-script.ps1'
+    Set-Content -LiteralPath $ScriptFile -Value "param(`$Context) Set-Content -LiteralPath '$Marker' -Value `$Context.Name"
+    try {
+      Register-DumplingsTaskProvider -Name MutatedTask -Create {
+        param($p)
+        [pscustomobject]@{
+          Name                = $p.Name
+          Path                = $p.Path
+          Config              = $p.Config
+          ScriptPath          = $p.Config.ScriptFile
+          InvocationSucceeded = $false
+          InvocationSkipped   = $false
+        }
+      }
+      $Target = $null
+      $Task = New-DumplingsProviderTask -Name MutatedTask -Properties @{ Name = 'Mutated'; Path = $null; Config = @{ ScriptFile = $ScriptFile } } -Scope $Scope -ExecutionTarget ([ref]$Target)
+      $Target | Should -Not -BeNullOrEmpty
+      $Target['Kind'] | Should -BeExactly 'File'
+      $Target['Value'] | Should -BeExactly $ScriptFile
+      # Simulate post-validation mutation (e.g., array wrapping or clearing) between construction and invocation
+      $Task.ScriptPath = @($ScriptFile)
+      Invoke-DumplingsProviderTask -Task $Task -Preference @{} -ExecutionTarget $Target
+      $Task.InvocationSucceeded | Should -BeTrue
+      Get-Content -LiteralPath $Marker -Raw | Should -Match 'Mutated'
+    } finally {
+      Clear-DumplingsTaskProviders
+    }
+  }
+
+  It 'raises a bounded worker invariant failure without leaking secrets or script text on corrupted or mutable ExecutionTarget' {
+    Import-Module (Join-Path $CoreRoot 'Libraries/Logging.psm1') -Global -ErrorAction Stop
+    Import-Module (Join-Path $CoreRoot 'Libraries/TaskProviders.psm1') -Scope Local -ErrorAction Stop
+    $SecretText = 'SUPER_SECRET_SCRIPT_BODY_12345'
+    $HostileType = "ghp_1234567890abcdef123456`r`n" + ('X' * 10000)
+    $Task = [pscustomobject]@{
+      Name                = 'CorruptedTarget'
+      Type                = $HostileType
+      Config              = @{}
+      ScriptPath          = $null
+      ScriptText          = $SecretText
+      InvocationSucceeded = $false
+      InvocationSkipped   = $false
+    }
+    # 1. Mutable Dictionary[string,string] must be rejected (exact ReadOnlyDictionary required)
+    $MutableTarget = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+    $MutableTarget['Kind'] = 'Text'
+    $MutableTarget['Value'] = 'param($Context) $null = $Context'
+    $Caught = $null
+    try {
+      Invoke-DumplingsProviderTask -Task $Task -Preference @{} -ExecutionTarget $MutableTarget
+    } catch {
+      $Caught = $_
+    }
+    $Caught | Should -Not -BeNullOrEmpty
+    $Caught.FullyQualifiedErrorId | Should -BeLike 'DumplingsWorkerInvariantFailure*'
+    $Caught.Exception.Data['DumplingsWorkerInvariantFailure'] | Should -BeTrue
+    $Caught.TargetObject | Should -BeNullOrEmpty
+    $Caught.Exception.Message.Length | Should -BeLessOrEqual 640
+    $Caught.Exception.Message | Should -Match 'Invalid execution target'
+    $Caught.Exception.Message | Should -Match 'runspace='
+    $Caught.Exception.Message | Should -Match 'scriptText=string\(len='
+    $Caught.Exception.Message | Should -Not -Match ([regex]::Escape($SecretText))
+    $Caught.Exception.Message | Should -Not -Match 'ghp_1234567890abcdef123456'
+
+    # 2. Subclass of ReadOnlyDictionary[string,string] must also be rejected (exact runtime type required)
+    class DerivedTestTarget : Collections.ObjectModel.ReadOnlyDictionary[string, string] {
+      DerivedTestTarget([Collections.Generic.IDictionary[string, string]]$d) : base($d) {}
+    }
+    $DerivedTarget = [DerivedTestTarget]::new($MutableTarget)
+    $CaughtSub = $null
+    try {
+      Invoke-DumplingsProviderTask -Task $Task -Preference @{} -ExecutionTarget $DerivedTarget
+    } catch { $CaughtSub = $_ }
+    $CaughtSub | Should -Not -BeNullOrEmpty
+    $CaughtSub.FullyQualifiedErrorId | Should -BeLike 'DumplingsWorkerInvariantFailure*'
+
+    # 3. Hostile task Name with Authorization header + GitHub token + 10k chars on no-target failure must be bounded and redacted
+    $HostileNameTask = [pscustomobject]@{
+      Name = "Authorization: Bearer MYSECRET123456789 ghp_abcdef1234567890`r`n" + ('Z' * 10000)
+      Type = 'PackageTask'; Config = @{}; ScriptPath = $null; ScriptText = $null
+      InvocationSucceeded = $false; InvocationSkipped = $false
+    }
+    $CaughtNoTarget = $null
+    try {
+      Invoke-DumplingsProviderTask -Task $HostileNameTask -Preference @{}
+    } catch { $CaughtNoTarget = $_ }
+    $CaughtNoTarget | Should -Not -BeNullOrEmpty
+    $CaughtNoTarget.FullyQualifiedErrorId | Should -BeLike 'DumplingsWorkerInvariantFailure*'
+    $CaughtNoTarget.TargetObject | Should -BeNullOrEmpty
+    $CaughtNoTarget.Exception.Message.Length | Should -BeLessOrEqual 720
+    $CaughtNoTarget.Exception.Message | Should -Not -Match 'MYSECRET123456789|ghp_abcdef1234567890'
+    $CaughtNoTarget.Exception.Message | Should -Not -Match "`r|`n"
+  }
+
+  It 'isolates worker-owned DumplingsDefaultParameterValues across 6 concurrent ThreadJob workers' {
+    if ($Missing) { Set-ItResult -Skipped -Because "Missing offline prerequisites: $Missing"; return }
+    $Root = Join-Path $TestDrive 'six-worker-isolation'
+    $ProviderDir = Join-Path $Root 'Modules/Task.SixWorker'
+    $null = New-Item -ItemType Directory -Path $ProviderDir -Force
+    Set-Content -LiteralPath "$ProviderDir/README.md" 'Six-worker isolation probe'
+    Set-Content -LiteralPath "$ProviderDir/LICENSE" 'Apache-2.0'
+    Set-Content -LiteralPath "$ProviderDir/Plugin.psd1" @'
+@{
+  Id = 'Task.SixWorker'
+  Version = '1.0.0'
+  Description = 'Six-worker isolation probe'
+  License = 'Apache-2.0'
+  PowerShellVersion = '7.6'
+  Dependencies = @()
+  Modules = @()
+  Initialize = 'Initialize.ps1'
+}
+'@
+    Set-Content -LiteralPath "$ProviderDir/Initialize.ps1" @'
+Register-DumplingsTaskProvider -Name IsoTask -Create {
+  param([Collections.IDictionary]$Properties)
+  $ScriptPath = if ($Properties['Path']) { Join-Path $Properties['Path'] 'Script.ps1' } else { $null }
+  [pscustomobject]@{
+    Name                = $Properties.Name
+    Path                = $Properties['Path']
+    Config              = $Properties.Config
+    ScriptPath          = $ScriptPath
+    InvocationSucceeded = $false
+    InvocationSkipped   = $false
+  }
+}
+'@
+    Set-Content -LiteralPath "$Root/Preset.yaml" @'
+- { id: fixture, name: 'core:plugin-store', config: { path: Modules } }
+- { name: Task.SixWorker }
+'@
+    Set-Content -LiteralPath "$Root/Preference.yaml" @'
+DefaultParameterValues:
+  "Invoke-WebRequest:ConnectionTimeoutSeconds": 15
+'@
+    $IsoRunsDir = Join-Path $Root 'iso-runs'
+    $null = New-Item -ItemType Directory -Path $IsoRunsDir -Force
+    foreach ($Idx in 1..24) {
+      $TaskDir = Join-Path $Root "Tasks/Iso$Idx"
+      $null = New-Item -ItemType Directory -Path $TaskDir -Force
+      Set-Content -LiteralPath "$TaskDir/Config.yaml" "Type: IsoTask`nSkip: false"
+      Set-Content -LiteralPath "$TaskDir/Script.ps1" @'
+param($Context)
+$Wok = $Global:DumplingsLogIdentifier[0]
+$RunsRoot = Join-Path (Split-Path -Parent (Split-Path -Parent $Context.Path)) 'iso-runs'
+[IO.File]::WriteAllText((Join-Path $RunsRoot "$($Context.Name).txt"), $Wok)
+$WaitSw = [Diagnostics.Stopwatch]::StartNew()
+while ($WaitSw.ElapsedMilliseconds -lt 4000) {
+  $Seen = @([IO.Directory]::GetFiles($RunsRoot, '*.txt') | ForEach-Object { [IO.File]::ReadAllText($_).Trim() } | Sort-Object -Unique)
+  if ($Seen.Count -ge 6) { break }
+  Start-Sleep -Milliseconds 60
+}
+Start-Sleep -Milliseconds 120
+# Mutate worker-local global defaults dictionary; must never leak to coordinator or other workers
+$Global:DumplingsDefaultParameterValues["Probe:${Wok}:$($Context.Name)"] = $Wok
+$Leaked = @($Global:DumplingsDefaultParameterValues.Keys | Where-Object { $_ -like 'Probe:*' -and $_ -notlike "Probe:${Wok}:*" })
+if ($Leaked.Count -gt 0) { throw "DefaultParameterValues leaked across workers: $($Leaked -join ', ')" }
+if ($PSDefaultParameterValues['Invoke-WebRequest:ConnectionTimeoutSeconds'] -ne 15) {
+  throw 'Missing base default parameter value'
+}
+'@
+    }
+    $Harness = Join-Path $Root 'run.ps1'
+    Set-Content -LiteralPath $Harness @'
+param($Runner, $Root)
+$ErrorActionPreference = 'Stop'
+Set-Location -LiteralPath $Root
+$env:TMP = $env:TEMP = (New-Item -ItemType Directory -Path "$Root/Temp" -Force).FullName
+Remove-Item -LiteralPath Env:\DUMPLINGS_SECRET -ErrorAction Ignore
+$Res = & $Runner -ThrottleLimit 6 -PassThru
+$Failed = @($Res | Where-Object { -not $_.InvocationSucceeded })
+if ($Failed.Count -gt 0) { throw "Failed tasks: $($Failed.Name -join ', ')" }
+if ($Res.Count -ne 24) { throw "Expected 24 task results, got $($Res.Count)" }
+'@
+    & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $Harness $Runner $Root *> "$Root/runner.log"
+    if ($LASTEXITCODE) { throw (Get-Content -LiteralPath "$Root/runner.log" -Raw) }
+    $DistinctWorkers = @(Get-ChildItem -LiteralPath $IsoRunsDir -Filter '*.txt' | ForEach-Object { (Get-Content -LiteralPath $_.FullName -Raw).Trim() } | Sort-Object -Unique)
+    $DistinctWorkers.Count | Should -Be 6 -Because 'all 6 distinct ThreadJob workers must execute tasks during the isolation probe'
+  }
+
+  It 'retires a ThreadJob worker cleanly upon DumplingsWorkerInvariantFailure while remaining workers complete the queue' {
+    if ($Missing) { Set-ItResult -Skipped -Because "Missing offline prerequisites: $Missing"; return }
+    $Root = Join-Path $TestDrive 'worker-retirement'
+    $ProviderDir = Join-Path $Root 'Modules/Task.RetireProbe'
+    $null = New-Item -ItemType Directory -Path $ProviderDir -Force
+    Set-Content -LiteralPath "$ProviderDir/README.md" 'Worker retirement probe'
+    Set-Content -LiteralPath "$ProviderDir/LICENSE" 'Apache-2.0'
+    Set-Content -LiteralPath "$ProviderDir/Plugin.psd1" @'
+@{
+  Id = 'Task.RetireProbe'
+  Version = '1.0.0'
+  Description = 'Worker retirement probe'
+  License = 'Apache-2.0'
+  PowerShellVersion = '7.6'
+  Dependencies = @()
+  Modules = @()
+  Initialize = 'Initialize.ps1'
+  Runtime = 'Runtime.ps1'
+}
+'@
+    Set-Content -LiteralPath "$ProviderDir/Runtime.ps1" @'
+@{
+  Apply = {
+    param($Context, $Config)
+    $Context.On('task:completed', {
+      param($EventContext)
+      if ($EventContext.TaskName -eq 'BadInvariant' -and $null -ne $EventContext.InvocationError) {
+        [IO.File]::WriteAllText((Join-Path $EventContext.RootPath 'runs/completed-error.txt'), [string]$EventContext.InvocationError)
+      }
+    })
+  }
+}
+'@
+    Set-Content -LiteralPath "$ProviderDir/Initialize.ps1" @'
+Register-DumplingsTaskProvider -Name RetireProbeTask -Create {
+  param([Collections.IDictionary]$Properties)
+  [pscustomobject]@{
+    Name                = $Properties.Name
+    Path                = $Properties['Path']
+    Config              = $Properties.Config
+    ScriptPath          = (Join-Path $Properties['Path'] 'Script.ps1')
+    InvocationSucceeded = $false
+    InvocationSkipped   = $false
+  }
+}
+'@
+    Set-Content -LiteralPath "$Root/Preset.yaml" @'
+- { id: fixture, name: 'core:plugin-store', config: { path: Modules } }
+- { name: Task.RetireProbe }
+'@
+    Set-Content -LiteralPath "$Root/Preference.yaml" '{}'
+    $RunsDir = Join-Path $Root 'runs'
+    $null = New-Item -ItemType Directory -Path $RunsDir -Force
+    $BadDir = Join-Path $Root 'Tasks/BadInvariant'
+    $null = New-Item -ItemType Directory -Path $BadDir -Force
+    Set-Content -LiteralPath "$BadDir/Config.yaml" "Type: RetireProbeTask`nSkip: false"
+    Set-Content -LiteralPath "$BadDir/Script.ps1" @'
+param($Context)
+$Wok = $Global:DumplingsLogIdentifier[0]
+$Ts = [Diagnostics.Stopwatch]::GetTimestamp()
+[IO.File]::WriteAllText((Join-Path (Split-Path -Parent (Split-Path -Parent $Context.Path)) 'runs/BadInvariant.txt'), "${Wok}|${Ts}")
+$Ex = [InvalidOperationException]::new('Simulated corrupted ExecutionTarget password="Example Six" client_secret="Example Five" api_key=example4 token = "TokSpaceSix" authorization=Basic BasicAuthVal9988 ghp_DummySecretToken987654')
+$Ex.Data['DumplingsWorkerInvariantFailure'] = $true
+throw $Ex
+'@
+    foreach ($Idx in 1..6) {
+      $GoodDir = Join-Path $Root "Tasks/Good$Idx"
+      $null = New-Item -ItemType Directory -Path $GoodDir -Force
+      Set-Content -LiteralPath "$GoodDir/Config.yaml" "Type: RetireProbeTask`nSkip: false"
+      Set-Content -LiteralPath "$GoodDir/Script.ps1" @'
+param($Context)
+$Wok = $Global:DumplingsLogIdentifier[0]
+$Ts = [Diagnostics.Stopwatch]::GetTimestamp()
+[IO.File]::WriteAllText((Join-Path (Split-Path -Parent (Split-Path -Parent $Context.Path)) "runs/$($Context.Name).txt"), "${Wok}|${Ts}")
+Start-Sleep -Milliseconds 120
+'@
+    }
+    $Harness = Join-Path $Root 'run.ps1'
+    Set-Content -LiteralPath $Harness @'
+param($Runner, $Root)
+$ErrorActionPreference = 'Stop'
+Set-Location -LiteralPath $Root
+$env:TMP = $env:TEMP = (New-Item -ItemType Directory -Path "$Root/Temp" -Force).FullName
+Remove-Item -LiteralPath Env:\DUMPLINGS_SECRET -ErrorAction Ignore
+$Res = & $Runner -ThrottleLimit 2 -PassThru
+$Bad = @($Res | Where-Object Name -EQ 'BadInvariant')
+$Good = @($Res | Where-Object { $_.Name -like 'Good*' -and $_.InvocationSucceeded })
+if ($Bad.Count -ne 1 -or $Bad[0].InvocationSucceeded) { throw 'Expected BadInvariant to fail' }
+if ($Good.Count -ne 6) { throw "Expected 6 Good tasks to succeed, got $($Good.Count)" }
+'@
+    & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $Harness $Runner $Root *> "$Root/runner.log"
+    if ($LASTEXITCODE) { throw (Get-Content -LiteralPath "$Root/runner.log" -Raw) }
+    $RunLog = Get-Content -LiteralPath "$Root/runner.log" -Raw
+    $RetireMatch = [regex]::Match($RunLog, 'Worker infrastructure invariant failed; retiring (DumplingsWok\d+)')
+    $RetireMatch.Success | Should -BeTrue
+    $RetiredWok = $RetireMatch.Groups[1].Value
+    $BadParts = (Get-Content -LiteralPath "$RunsDir/BadInvariant.txt" -Raw).Trim().Split('|')
+    $BadParts[0] | Should -BeExactly $RetiredWok
+    $BadTs = [long]$BadParts[1]
+    $GoodAfterOnRetired = [Collections.Generic.List[string]]::new()
+    $GoodAfterOnSurvivor = [Collections.Generic.List[string]]::new()
+    foreach ($Idx in 1..6) {
+      $P = (Get-Content -LiteralPath "$RunsDir/Good$Idx.txt" -Raw).Trim().Split('|')
+      if ([long]$P[1] -gt $BadTs) {
+        if ($P[0] -ceq $RetiredWok) { $GoodAfterOnRetired.Add("Good$Idx") }
+        else { $GoodAfterOnSurvivor.Add("Good$Idx") }
+      }
+    }
+    $GoodAfterOnRetired.Count | Should -Be 0 -Because 'retired worker must not claim or execute any further tasks after retirement'
+    $GoodAfterOnSurvivor.Count | Should -BeGreaterThan 0 -Because 'at least one task must start after BadInvariant on the surviving worker so the test is non-vacuous'
+    $RunLog | Should -Not -Match 'Example Five|Example Six|example4|TokSpaceSix|BasicAuthVal9988|ghp_DummySecretToken987654'
+    $CompletedErr = Get-Content -LiteralPath "$RunsDir/completed-error.txt" -Raw
+    $CompletedErr | Should -Not -Match 'Example Five|Example Six|example4|TokSpaceSix|BasicAuthVal9988|ghp_DummySecretToken987654'
+    $CompletedErr | Should -Match 'password=<redacted>'
+    $CompletedErr | Should -Match 'client_secret=<redacted>'
+    $CompletedErr | Should -Match 'api_key=<redacted>'
+    $CompletedErr | Should -Match 'token = <redacted>'
+    $CompletedErr | Should -Match 'authorization=Basic <redacted>'
+  }
 }

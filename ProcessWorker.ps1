@@ -37,16 +37,19 @@ $Global:DumplingsPreference = $Init.Preference
 $Global:DumplingsSecret = $Init.Secret
 $Global:DumplingsStorage = [hashtable]::Synchronized(@{})
 $Global:DumplingsSessionStorage = [ordered]@{}
-$Global:DumplingsDefaultParameterValues = $Init.DefaultParameterValues
+$Global:DumplingsDefaultParameterValues = [Management.Automation.DefaultParameterDictionary]::new()
+if ($Init.DefaultParameterValues -is [Collections.IDictionary]) {
+  foreach ($Entry in $Init.DefaultParameterValues.GetEnumerator()) {
+    $Global:DumplingsDefaultParameterValues[$Entry.Key] = $Entry.Value
+  }
+}
 $Global:DumplingsCache = $Init.CachePath
 $Global:DumplingsOutput = $Init.OutputPath
 $Global:DumplingsLogIdentifier = @($WokName, $TaskName)
 $Script:DumplingsLogIdentifier = @($WokName, $TaskName)
 $PSDefaultParameterValues = [Management.Automation.DefaultParameterDictionary]::new()
-if ($Global:DumplingsDefaultParameterValues -is [Collections.IDictionary]) {
-  foreach ($Entry in $Global:DumplingsDefaultParameterValues.GetEnumerator()) {
-    $PSDefaultParameterValues[$Entry.Key] = $Entry.Value
-  }
+foreach ($Entry in $Global:DumplingsDefaultParameterValues.GetEnumerator()) {
+  $PSDefaultParameterValues[$Entry.Key] = $Entry.Value
 }
 
 $Outcome = 'Failed'
@@ -247,7 +250,8 @@ try {
         ConfigOrigins = Copy-DumplingsTaskConfiguration $Record.TaskPreset.Origin
       }
     }
-    $Task = TaskProviders\New-DumplingsProviderTask -Name $TaskType -Properties $Properties -Scope $TaskScope
+    $ExecutionTarget = $null
+    $Task = TaskProviders\New-DumplingsProviderTask -Name $TaskType -Properties $Properties -Scope $TaskScope -ExecutionTarget ([ref]$ExecutionTarget)
     $TaskHookContext.Task = $Task
     try {
       if ($WorkerHookContext.PluginRuntime) {
@@ -256,13 +260,30 @@ try {
       if ($TaskRuntime) {
         PluginRuntime\Invoke-DumplingsPluginHook -Runtime $TaskRuntime -Name 'task:before' -Context $TaskHookContext
       }
-      TaskProviders\Invoke-DumplingsProviderTask -Task $Task -Preference $Init.Preference -ErrorAction Stop
+      TaskProviders\Invoke-DumplingsProviderTask -Task $Task -Preference $Init.Preference -ExecutionTarget $ExecutionTarget -ErrorAction Stop
     } catch {
       $Task.InvocationSucceeded = $false
       $Task.InvocationSkipped = $false
-      $TaskHookContext.InvocationError = $_
-      $TaskErrors.Add($_.Exception.Message)
-      Write-Log "A task lifecycle operation failed: $_" -Level Error
+      $ErrMsg = if (-not [string]::IsNullOrWhiteSpace($_.Exception.Message)) { $_.Exception.Message } else { [string]$_ }
+      $IsInvariantFailure = ($_.FullyQualifiedErrorId -like 'DumplingsWorkerInvariantFailure*') -or
+        ($null -ne $_.Exception -and $null -ne $_.Exception.Data -and $_.Exception.Data.Contains('DumplingsWorkerInvariantFailure') -and $_.Exception.Data['DumplingsWorkerInvariantFailure'] -eq $true)
+      if ($IsInvariantFailure) {
+        $SafeProcTask = TaskProviders\Format-DumplingsDiagnosticToken -Value $TaskName -MaxLength 128
+        $SafeErrDetail = TaskProviders\Format-DumplingsDiagnosticToken -Value $ErrMsg -MaxLength 512
+        $TaskErrors.Add($SafeErrDetail)
+        $TaskHookContext.InvocationError = [InvalidOperationException]::new($SafeErrDetail)
+        $PrevLogId = $Global:DumplingsLogIdentifier
+        $Global:DumplingsLogIdentifier = @($WokName, $SafeProcTask)
+        try {
+          Write-Log "Worker infrastructure invariant failed for '$SafeProcTask': $SafeErrDetail" -Level Error
+        } finally {
+          $Global:DumplingsLogIdentifier = $PrevLogId
+        }
+      } else {
+        $TaskHookContext.InvocationError = $_
+        $TaskErrors.Add($ErrMsg)
+        Write-Log "A task lifecycle operation failed: $_" -Level Error
+      }
     } finally {
       if ($TaskRuntime) {
         try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $TaskRuntime -Name 'task:after' -Context $TaskHookContext -Reverse }

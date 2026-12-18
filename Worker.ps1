@@ -27,16 +27,19 @@ $PreviousSessionStorageValue = if ($HasPreviousSessionStorage) { $PreviousSessio
 $Global:DumplingsSessionStorage = [ordered]@{
   ClaimNamespaces = if ($Context.Contains('ClaimNamespaces')) { $Context.ClaimNamespaces } else { $null }
 }
-$Global:DumplingsDefaultParameterValues = $Context.DefaultParameterValues
+$Global:DumplingsDefaultParameterValues = [Management.Automation.DefaultParameterDictionary]::new()
+if ($Context.DefaultParameterValues -is [Collections.IDictionary]) {
+  foreach ($Entry in $Context.DefaultParameterValues.GetEnumerator()) {
+    $Global:DumplingsDefaultParameterValues[$Entry.Key] = $Entry.Value
+  }
+}
 $Global:DumplingsCache = $Context.CachePath
 $Global:DumplingsOutput = $Context.OutputPath
 $Global:DumplingsLogIdentifier = @($WokName)
 $Script:DumplingsLogIdentifier = @($WokName)
 $PSDefaultParameterValues = [Management.Automation.DefaultParameterDictionary]::new()
-if ($Global:DumplingsDefaultParameterValues -is [Collections.IDictionary]) {
-  foreach ($Entry in $Global:DumplingsDefaultParameterValues.GetEnumerator()) {
-    $PSDefaultParameterValues[$Entry.Key] = $Entry.Value
-  }
+foreach ($Entry in $Global:DumplingsDefaultParameterValues.GetEnumerator()) {
+  $PSDefaultParameterValues[$Entry.Key] = $Entry.Value
 }
 $WorkerHookContext = [ordered]@{
   RootPath = $Context.RootPath; ModulePath = $Context.ModulePath; Preference = $Context.Preference
@@ -124,11 +127,13 @@ try {
     $StartedAt = [Diagnostics.Stopwatch]::GetTimestamp()
     if ($null -ne $TaskObservers) { $TaskObservers.NotifyStart($TaskName, $WokName, $StartedAt) }
     $Task = $null
+    $ExecutionTarget = $null
     $Snapshot = $null
     $TaskHookContext = $null
     $TaskRuntime = $null
     $TaskErrors = [Collections.Generic.List[string]]::new()
     $Outcome = 'Failed'
+    $RetireWorker = $false
     try {
       $Record = $Context.Plan.Tasks[$TaskName]
       $IsDynamicRecord = [bool]($Record.PSObject.Properties['IsDynamic'] -and $Record.IsDynamic)
@@ -223,7 +228,7 @@ try {
             ConfigOrigins = Copy-DumplingsTaskConfiguration $EffectiveTaskPreset.Origin
           }
         }
-        $Task = TaskProviders\New-DumplingsProviderTask -Name $TaskType -Properties $Properties -Scope $TaskHookContext.Scope
+        $Task = TaskProviders\New-DumplingsProviderTask -Name $TaskType -Properties $Properties -Scope $TaskHookContext.Scope -ExecutionTarget ([ref]$ExecutionTarget)
         $TaskHookContext.Task = $Task
         try {
           if ($CoordinatorRuntime) {
@@ -235,14 +240,31 @@ try {
           if ($TaskRuntime) {
             PluginRuntime\Invoke-DumplingsPluginHook -Runtime $TaskRuntime -Name 'task:before' -Context $TaskHookContext
           }
-          TaskProviders\Invoke-DumplingsProviderTask -Task $Task -Preference $Context.Preference -ErrorAction Stop
+          TaskProviders\Invoke-DumplingsProviderTask -Task $Task -Preference $Context.Preference -ExecutionTarget $ExecutionTarget -ErrorAction Stop
         } catch {
           $Task.InvocationSucceeded = $false
           $Task.InvocationSkipped = $false
-          $TaskHookContext.InvocationError = $_
           $ErrMsg = if (-not [string]::IsNullOrWhiteSpace($_.Exception.Message)) { $_.Exception.Message } else { [string]$_ }
-          $TaskErrors.Add($ErrMsg)
-          Write-Log "A task lifecycle operation failed: $_" -Level Error
+          $IsInvariantFailure = ($_.FullyQualifiedErrorId -like 'DumplingsWorkerInvariantFailure*') -or
+            ($null -ne $_.Exception -and $null -ne $_.Exception.Data -and $_.Exception.Data.Contains('DumplingsWorkerInvariantFailure') -and $_.Exception.Data['DumplingsWorkerInvariantFailure'] -eq $true)
+          if ($IsInvariantFailure) {
+            $RetireWorker = $true
+            $SafeRetireTask = TaskProviders\Format-DumplingsDiagnosticToken -Value $TaskName -MaxLength 128
+            $SafeErrDetail = TaskProviders\Format-DumplingsDiagnosticToken -Value $ErrMsg -MaxLength 512
+            $TaskErrors.Add($SafeErrDetail)
+            $TaskHookContext.InvocationError = [InvalidOperationException]::new($SafeErrDetail)
+            $PrevLogId = $Global:DumplingsLogIdentifier
+            $Global:DumplingsLogIdentifier = @($WokName, $SafeRetireTask)
+            try {
+              Write-Log "Worker infrastructure invariant failed; retiring $WokName after completing '$SafeRetireTask': $SafeErrDetail" -Level Error
+            } finally {
+              $Global:DumplingsLogIdentifier = $PrevLogId
+            }
+          } else {
+            $TaskHookContext.InvocationError = $_
+            $TaskErrors.Add($ErrMsg)
+            Write-Log "A task lifecycle operation failed: $_" -Level Error
+          }
         } finally {
           if ($TaskRuntime) {
             try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $TaskRuntime -Name 'task:after' -Context $TaskHookContext -Reverse }
@@ -318,6 +340,7 @@ try {
       $Global:DumplingsLogIdentifier = @($WokName)
       Write-Progress -Id 0 -Activity Dumplings -PercentComplete (100 * $Context.Scheduler.CompletedCount / $Context.Scheduler.Count) -Status "$($Context.Scheduler.CompletedCount)/$($Context.Scheduler.Count)" -CurrentOperation $TaskName
     }
+    if ($RetireWorker) { break }
   }
 } finally {
   # A worker can fail during imports or hooks. Release its active task even when

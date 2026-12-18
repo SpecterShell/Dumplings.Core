@@ -97,10 +97,189 @@ function Register-DumplingsTaskProvider {
   if ($null -ne $Snapshot) { $Script:TaskProviderSnapshots[$Name] = $Snapshot }
 }
 
-function Get-TaskContextValue ($Task, [string]$Name) {
-  if ($Task -is [Collections.IDictionary]) { return , $Task[$Name] }
+function Get-TaskContextPropertyInfo {
+  param ($Task, [string]$Name)
+  if ($null -eq $Task) { return [ordered]@{ Exists = $false; Value = $null } }
+  if ($Task -is [Collections.IDictionary]) {
+    if (([Collections.IDictionary]$Task).Contains($Name)) {
+      return [ordered]@{ Exists = $true; Value = $Task[$Name] }
+    }
+    return [ordered]@{ Exists = $false; Value = $null }
+  }
   $Property = $Task.PSObject.Properties[$Name]
-  if ($null -ne $Property) { return , $Property.Value }
+  if ($null -ne $Property) {
+    return [ordered]@{ Exists = $true; Value = $Property.Value }
+  }
+  return [ordered]@{ Exists = $false; Value = $null }
+}
+
+function Get-TaskContextValue ($Task, [string]$Name) {
+  $Info = Get-TaskContextPropertyInfo -Task $Task -Name $Name
+  if ($Info.Exists) { return , $Info.Value }
+}
+
+function New-DumplingsExecutionTarget {
+  param (
+    [Parameter(Mandatory)][ValidateSet('File', 'Text')][string]$Kind,
+    [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Value
+  )
+  $Map = [Collections.Generic.Dictionary[string, string]]::new(2, [StringComparer]::Ordinal)
+  $Map['Kind'] = $Kind
+  $Map['Value'] = $Value
+  return [Collections.ObjectModel.ReadOnlyDictionary[string, string]]::new($Map)
+}
+
+function New-DumplingsWorkerInvariantException {
+  param ([Parameter(Mandatory)][string]$Message)
+  $Ex = [InvalidOperationException]::new($Message)
+  $Ex.Data['DumplingsWorkerInvariantFailure'] = $true
+  return $Ex
+}
+
+function Format-DumplingsDiagnosticToken {
+  param (
+    [AllowNull()][object]$Value,
+    [int]$MaxLength = 64
+  )
+  if ($null -eq $Value) { return 'null' }
+  $Text = [regex]::Replace([string]$Value, '[\p{Cc}\p{Cf}]+', ' ').Trim()
+  if ([string]::IsNullOrEmpty($Text)) { return 'empty' }
+  $Text = [regex]::Replace($Text, '(?i)\b(authorization\s*[:=]\s*(?:Bearer|Basic|Token)\s+)(?!<redacted>|\[REDACTED\])(?:"[^"]*"|''[^'']*''|[^\s,;''"&)}\]]+)', '$1<redacted>')
+  $Text = [regex]::Replace($Text, '(?i)\b((?:password|passwd|pwd|secret|client_secret|token|access_token|refresh_token|id_token|auth_token|private_token|api_key|apikey|authorization)\s*[:=]\s*)(?!<redacted>|\[REDACTED\]|(?:Bearer|Basic|Token)\s+(?:<redacted>|\[REDACTED\]))(?:"[^"]*"|''[^'']*''|[^\s,;''"&)}\]]+)', '$1<redacted>')
+  $Text = [regex]::Replace($Text, '(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|syt_[A-Za-z0-9_=-]{8,}|bot\d+:[A-Za-z0-9_-]{8,})(?![A-Za-z0-9_-])', '<redacted>')
+  $Text = [regex]::Replace($Text, '(?i)\b((?:Bearer|Basic|Token)\s+)(?![:=]|<redacted>|\[REDACTED\])(?:"[^"]*"|''[^'']*''|[^\s,;''"&)}\]]+)', '$1<redacted>')
+  if ($Text.Length -gt $MaxLength) {
+    return $Text.Substring(0, $MaxLength) + '...'
+  }
+  return $Text
+}
+
+function Format-DumplingsExecutionTargetDiagnostic {
+  param (
+    $Task,
+    $ExecutionTarget
+  )
+  $Describe = {
+    param ($Info)
+    if (-not $Info.Exists) { return 'missing' }
+    $V = $Info.Value
+    if ($null -eq $V) { return 'null' }
+    $TypeName = Format-DumplingsDiagnosticToken -Value $V.GetType().Name -MaxLength 48
+    if ($V -is [string]) { return "string(len=$($V.Length))" }
+    if ($V -is [Collections.ICollection]) { return "${TypeName}(count=$($V.Count))" }
+    return $TypeName
+  }
+  $LogId = Get-Variable -Name DumplingsLogIdentifier -Scope Global -ValueOnly -ErrorAction Ignore
+  $RawWorker = if ($LogId -is [array] -and $LogId.Count -gt 0 -and $null -ne $LogId[0]) { [string]$LogId[0] } else { 'unknown' }
+  $Worker = Format-DumplingsDiagnosticToken -Value $RawWorker -MaxLength 48
+  $RunspaceId = try {
+    $Rs = [Management.Automation.Runspaces.Runspace]::DefaultRunspace
+    if ($null -ne $Rs) { [string]$Rs.Id } else { 'none' }
+  } catch { 'error' }
+  $ThreadId = [Environment]::CurrentManagedThreadId
+  $CtxType = if ($null -ne $Task) { Format-DumplingsDiagnosticToken -Value $Task.GetType().Name -MaxLength 48 } else { 'null' }
+  $PathInfo = Get-TaskContextPropertyInfo -Task $Task -Name 'ScriptPath'
+  $TextInfo = Get-TaskContextPropertyInfo -Task $Task -Name 'ScriptText'
+  $TypeInfo = Get-TaskContextPropertyInfo -Task $Task -Name 'Type'
+  $TaskTypeName = if ($TypeInfo.Exists -and $TypeInfo.Value -is [string] -and -not [string]::IsNullOrWhiteSpace($TypeInfo.Value)) {
+    Format-DumplingsDiagnosticToken -Value $TypeInfo.Value -MaxLength 48
+  } else { 'unknown' }
+  $Defaults = Get-Variable -Name DumplingsDefaultParameterValues -Scope Global -ValueOnly -ErrorAction Ignore
+  $DefaultsDesc = if ($null -eq $Defaults) { 'null' }
+  elseif ($Defaults -is [Collections.IDictionary]) { "$(Format-DumplingsDiagnosticToken -Value $Defaults.GetType().Name -MaxLength 48)(count=$($Defaults.Count))" }
+  else { Format-DumplingsDiagnosticToken -Value $Defaults.GetType().Name -MaxLength 48 }
+  $TargetDesc = if ($null -eq $ExecutionTarget) { 'null' }
+  elseif ($ExecutionTarget -is [Collections.ObjectModel.ReadOnlyDictionary[string, string]]) {
+    [string]$K = $null
+    [string]$V = $null
+    $HasK = $ExecutionTarget.TryGetValue('Kind', [ref]$K)
+    $HasV = $ExecutionTarget.TryGetValue('Value', [ref]$V)
+    $KindLabel = if (-not $HasK) { 'missing' }
+    elseif ([string]::Equals($K, 'File', [StringComparison]::Ordinal)) { 'File' }
+    elseif ([string]::Equals($K, 'Text', [StringComparison]::Ordinal)) { 'Text' }
+    else { 'invalid' }
+    $Matches = $false
+    if ($HasK -and $HasV) {
+      if ($KindLabel -ceq 'File') { $Matches = ($PathInfo.Exists -and $PathInfo.Value -is [string] -and [string]::Equals($PathInfo.Value, $V, [StringComparison]::Ordinal)) }
+      elseif ($KindLabel -ceq 'Text') { $Matches = ($TextInfo.Exists -and $TextInfo.Value -is [string] -and [string]::Equals($TextInfo.Value, $V, [StringComparison]::Ordinal)) }
+    }
+    "ReadOnlyDict(kind=$KindLabel,hasVal=$HasV,matchesContext=$Matches)"
+  } else {
+    Format-DumplingsDiagnosticToken -Value $ExecutionTarget.GetType().Name -MaxLength 48
+  }
+  $Diag = "worker=$Worker runspace=$RunspaceId thread=$ThreadId ps=$($PSVersionTable.PSVersion) dotnet=$([Environment]::Version) taskType=$TaskTypeName ctx=$CtxType scriptPath=$(& $Describe $PathInfo) scriptText=$(& $Describe $TextInfo) target=$TargetDesc defaults=$DefaultsDesc"
+  if ($Diag.Length -gt 512) { return $Diag.Substring(0, 512) + '...' }
+  return $Diag
+}
+
+function Resolve-DumplingsTaskExecutionTarget {
+  param (
+    [Parameter(Mandatory)]$Task,
+    [AllowNull()][string]$ProviderName,
+    [switch]$RequireExistingFile
+  )
+  $PathInfo = Get-TaskContextPropertyInfo -Task $Task -Name 'ScriptPath'
+  $TextInfo = Get-TaskContextPropertyInfo -Task $Task -Name 'ScriptText'
+  $NameInfo = Get-TaskContextPropertyInfo -Task $Task -Name 'Name'
+  $TaskName = if ($NameInfo.Exists -and $NameInfo.Value -is [string] -and -not [string]::IsNullOrWhiteSpace($NameInfo.Value)) {
+    Format-DumplingsDiagnosticToken -Value $NameInfo.Value -MaxLength 128
+  } else { '<unknown>' }
+
+  $RawPath = $PathInfo.Value
+  $RawText = $TextInfo.Value
+  $HasPathValue = $PathInfo.Exists -and $null -ne $RawPath -and -not ($RawPath -is [string] -and [string]::IsNullOrWhiteSpace($RawPath))
+  $HasTextValue = $TextInfo.Exists -and $null -ne $RawText -and -not ($RawText -is [string] -and [string]::IsNullOrWhiteSpace($RawText))
+
+  if ($HasPathValue) {
+    if ($RawPath -isnot [string] -or -not [IO.Path]::IsPathFullyQualified($RawPath) -or ($RequireExistingFile -and -not (Test-Path -LiteralPath $RawPath -PathType Leaf))) {
+      if ($ProviderName) {
+        throw "Task provider '$ProviderName' returned an invalid ScriptPath for '$TaskName'; expected the absolute path of an existing script."
+      }
+      throw "Task '$TaskName' has an invalid ScriptPath; expected a fully-qualified script path."
+    }
+    if ($HasTextValue) {
+      if ($ProviderName) {
+        throw "Task provider '$ProviderName' must return either ScriptPath or ScriptText for '$TaskName', not both."
+      }
+      throw "Task '$TaskName' specifies both ScriptPath and ScriptText."
+    }
+    return (New-DumplingsExecutionTarget -Kind 'File' -Value $RawPath)
+  }
+
+  if ($HasTextValue) {
+    if ($RawText -isnot [string]) {
+      if ($ProviderName) {
+        throw "Task provider '$ProviderName' returned a non-string ScriptText for '$TaskName'."
+      }
+      throw "Task '$TaskName' has a non-string ScriptText."
+    }
+    return (New-DumplingsExecutionTarget -Kind 'Text' -Value $RawText)
+  }
+
+  if ($ProviderName) {
+    throw "Task provider '$ProviderName' must return either the absolute path of an existing script or non-empty ScriptText for '$TaskName'."
+  }
+  $Diag = Format-DumplingsExecutionTargetDiagnostic -Task $Task -ExecutionTarget $null
+  $Ex = New-DumplingsWorkerInvariantException -Message "Task '$TaskName' has neither a ScriptPath nor ScriptText to invoke. [$Diag]"
+  throw $Ex
+}
+
+function Copy-DumplingsDefaultParameterDictionary {
+  <#
+  .SYNOPSIS
+    Create an isolated DefaultParameterDictionary copy from a source dictionary.
+  #>
+  [CmdletBinding()]
+  [OutputType([Management.Automation.DefaultParameterDictionary])]
+  param ([AllowNull()][Collections.IDictionary]$Source)
+
+  $BoundDefaults = [Management.Automation.DefaultParameterDictionary]::new()
+  if ($Source -is [Collections.IDictionary]) {
+    foreach ($Entry in $Source.GetEnumerator()) {
+      $BoundDefaults[$Entry.Key] = $Entry.Value
+    }
+  }
+  return $BoundDefaults
 }
 
 function New-DumplingsProviderTask {
@@ -114,6 +293,8 @@ function New-DumplingsProviderTask {
     Scoped tasks also receive the read-only Services role map and TaskPreset provenance.
   .PARAMETER Scope
     Invocation resource scope. The artifact owner must support disposal without a runspace.
+  .PARAMETER ExecutionTarget
+    Optional reference receiving the validated, immutable execution target for Invoke-DumplingsProviderTask.
   #>
   [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Creates a context and attaches its owner to the supplied scope.')]
   param (
@@ -129,7 +310,8 @@ function New-DumplingsProviderTask {
       })]
     [string]$Name,
     [Parameter(Mandatory)][Collections.IDictionary]$Properties,
-    [Parameter(Mandatory)]$Scope
+    [Parameter(Mandatory)]$Scope,
+    [ref]$ExecutionTarget
   )
   if ($null -eq $Script:TaskProviders) { throw 'The task provider registry is not active.' }
   $Create = $null
@@ -158,25 +340,16 @@ function New-DumplingsProviderTask {
     (Get-TaskContextValue $Task InvocationSucceeded) -isnot [bool] -or (Get-TaskContextValue $Task InvocationSkipped) -isnot [bool]) {
     throw "Task provider '$Name' must return the requested Name and Path, a Config dictionary, and Boolean invocation flags."
   }
-  $ScriptPath = Get-TaskContextValue $Task ScriptPath
-  $ScriptText = Get-TaskContextValue $Task ScriptText
-  $HasValidScriptFile = $ScriptPath -is [string] -and -not [string]::IsNullOrWhiteSpace($ScriptPath) -and [IO.Path]::IsPathFullyQualified($ScriptPath) -and (Test-Path -LiteralPath $ScriptPath -PathType Leaf)
-  $HasValidScriptText = $ScriptText -is [string] -and -not [string]::IsNullOrWhiteSpace($ScriptText)
-  if (-not $HasValidScriptFile -and -not $HasValidScriptText) {
-    throw "Task provider '$Name' must return either the absolute path of an existing script or non-empty ScriptText for '$($Task.Name)'."
+  $ValidatedTarget = Resolve-DumplingsTaskExecutionTarget -Task $Task -ProviderName $Name -RequireExistingFile
+  if ($null -ne $ExecutionTarget) {
+    $ExecutionTarget.Value = $ValidatedTarget
   }
   return $Task
 }
 
 function Get-TaskDefaultParameterDictionary {
-  $BoundDefaults = [Management.Automation.DefaultParameterDictionary]::new()
   $Defaults = Get-Variable -Name DumplingsDefaultParameterValues -Scope Global -ValueOnly -ErrorAction Ignore
-  if ($Defaults -is [Collections.IDictionary]) {
-    foreach ($Entry in $Defaults.GetEnumerator()) {
-      $BoundDefaults[$Entry.Key] = $Entry.Value
-    }
-  }
-  return $BoundDefaults
+  return (Copy-DumplingsDefaultParameterDictionary -Source $(if ($Defaults -is [Collections.IDictionary]) { $Defaults } else { $null }))
 }
 
 function Invoke-DumplingsProviderTask {
@@ -187,11 +360,15 @@ function Invoke-DumplingsProviderTask {
     Task context returned by the provider. Invocation flags are updated in place.
   .PARAMETER Preference
     Runner preferences. Force or NoSkip overrides the task's Skip setting.
+  .PARAMETER ExecutionTarget
+    Optional validated execution target captured during New-DumplingsProviderTask so
+    invocation dispatches independently of later context mutations.
   #>
   [CmdletBinding()]
   param (
     [Parameter(Mandatory)]$Task,
-    [Parameter(Mandatory)][Collections.IDictionary]$Preference
+    [Parameter(Mandatory)][Collections.IDictionary]$Preference,
+    [AllowNull()][object]$ExecutionTarget
   )
   $Task.InvocationSucceeded = $false
   $Task.InvocationSkipped = !$Preference['Force'] -and !$Preference['NoSkip'] -and [bool]$Task.Config['Skip']
@@ -200,20 +377,52 @@ function Invoke-DumplingsProviderTask {
     return
   }
   Write-Log 'Run!'
+  $TargetKind = $null
+  $TargetValue = $null
+  $SafeTaskName = Format-DumplingsDiagnosticToken -Value $Task.Name -MaxLength 128
+  if ($PSBoundParameters.ContainsKey('ExecutionTarget')) {
+    [string]$Kind = $null
+    [string]$Value = $null
+    $ValidTarget = $null -ne $ExecutionTarget -and
+      $ExecutionTarget.GetType() -eq [Collections.ObjectModel.ReadOnlyDictionary[string, string]] -and
+      $ExecutionTarget.TryGetValue('Kind', [ref]$Kind) -and
+      $ExecutionTarget.TryGetValue('Value', [ref]$Value) -and
+      -not [string]::IsNullOrWhiteSpace($Value) -and (
+        ([string]::Equals($Kind, 'File', [StringComparison]::Ordinal) -and [IO.Path]::IsPathFullyQualified($Value)) -or
+        [string]::Equals($Kind, 'Text', [StringComparison]::Ordinal)
+      )
+    if (-not $ValidTarget) {
+      $Diag = Format-DumplingsExecutionTargetDiagnostic -Task $Task -ExecutionTarget $ExecutionTarget
+      $Ex = New-DumplingsWorkerInvariantException -Message "Invalid execution target for task '$SafeTaskName'. [$Diag]"
+      $PSCmdlet.ThrowTerminatingError([Management.Automation.ErrorRecord]::new($Ex, 'DumplingsWorkerInvariantFailure', [Management.Automation.ErrorCategory]::InvalidOperation, $null))
+    }
+    $TargetKind = $Kind
+    $TargetValue = $Value
+  } else {
+    try {
+      $ResolvedTarget = Resolve-DumplingsTaskExecutionTarget -Task $Task
+      $TargetKind = $ResolvedTarget['Kind']
+      $TargetValue = $ResolvedTarget['Value']
+    } catch {
+      if ($_.Exception -and $_.Exception.Data -and $_.Exception.Data.Contains('DumplingsWorkerInvariantFailure') -and $_.Exception.Data['DumplingsWorkerInvariantFailure'] -eq $true) {
+        $PSCmdlet.ThrowTerminatingError([Management.Automation.ErrorRecord]::new($_.Exception, 'DumplingsWorkerInvariantFailure', [Management.Automation.ErrorCategory]::InvalidOperation, $null))
+      }
+      throw
+    }
+  }
   # Bind an invocation-local copy inside the module scope so task scripts and
   # lazy-loaded helpers inherit Preference.yaml DefaultParameterValues without
   # cross-task mutation leaks or stale defaults from earlier runs.
   $PSDefaultParameterValues = Get-TaskDefaultParameterDictionary
-  $ScriptPath = Get-TaskContextValue $Task ScriptPath
-  if ($ScriptPath -is [string] -and -not [string]::IsNullOrWhiteSpace($ScriptPath)) {
-    $null = & $ScriptPath -Context $Task
-  } else {
-    $ScriptText = Get-TaskContextValue $Task ScriptText
-    if ($ScriptText -isnot [string] -or [string]::IsNullOrWhiteSpace($ScriptText)) {
-      throw "Task '$($Task.Name)' has neither a ScriptPath nor ScriptText to invoke."
-    }
-    $Compiled = [scriptblock]::Create($ScriptText)
+  if ([string]::Equals($TargetKind, 'File', [StringComparison]::Ordinal)) {
+    $null = & $TargetValue -Context $Task
+  } elseif ([string]::Equals($TargetKind, 'Text', [StringComparison]::Ordinal)) {
+    $Compiled = [scriptblock]::Create($TargetValue)
     $null = & $Compiled -Context $Task
+  } else {
+    $Diag = Format-DumplingsExecutionTargetDiagnostic -Task $Task -ExecutionTarget $ExecutionTarget
+    $Ex = New-DumplingsWorkerInvariantException -Message "Unsupported execution target kind for task '$SafeTaskName'. [$Diag]"
+    $PSCmdlet.ThrowTerminatingError([Management.Automation.ErrorRecord]::new($Ex, 'DumplingsWorkerInvariantFailure', [Management.Automation.ErrorCategory]::InvalidOperation, $null))
   }
   $Task.InvocationSucceeded = $true
 }
@@ -265,4 +474,4 @@ function New-DumplingsTaskSnapshot {
   [pscustomobject]$Snapshot
 }
 
-Export-ModuleMember -Function Initialize-DumplingsTaskProviders, Clear-DumplingsTaskProviders, Get-DumplingsTaskProviderName, Register-DumplingsTaskProvider, New-DumplingsProviderTask, Invoke-DumplingsProviderTask, New-DumplingsTaskSnapshot, Start-DumplingsTaskPluginScope
+Export-ModuleMember -Function Initialize-DumplingsTaskProviders, Clear-DumplingsTaskProviders, Get-DumplingsTaskProviderName, Register-DumplingsTaskProvider, Format-DumplingsDiagnosticToken, Copy-DumplingsDefaultParameterDictionary, New-DumplingsProviderTask, Invoke-DumplingsProviderTask, New-DumplingsTaskSnapshot, Start-DumplingsTaskPluginScope
