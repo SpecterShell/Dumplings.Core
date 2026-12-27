@@ -552,7 +552,7 @@ Export-ModuleMember -Function Get-LazyConfigurableValue
     }
   }
 
-  It 'auto-loads Lazy plugin commands and aliases on demand inside workers via CommandNotFoundAction' {
+  It 'requires explicit Import-DumplingsPlugin in workers without a CommandNotFoundAction hook and enforces activation boundaries' {
     $null = New-HostCapFixturePlugin -Store $Store -Id 'Fixture.SimpleProvider' -Fields @{
       Modules    = "@('SimpleProvider.psm1')"
       Initialize = "'Initialize.ps1'"
@@ -581,12 +581,20 @@ if (Get-Command Register-DumplingsTaskProvider -ErrorAction Ignore) {
 }
 '@
     }
-    $null = New-HostCapFixturePlugin -Store $Store -Id 'Lazy.Used' -Fields @{
+    $null = New-HostCapFixturePlugin -Store $Store -Id 'Lazy.UsedDep' -Fields @{
       Activation = "'Lazy'"
-      Modules    = "@('LazyUsed.psm1')"
-      Exports    = "@('Get-LazyWorkerInfo', 'glwi')"
-      Runtime    = "'Runtime.ps1'"
-      Defaults   = "'Defaults.psd1'"
+      Modules    = "@('LazyUsedDep.psm1')"
+      Exports    = "@('Get-LazyUsedDepTag')"
+    } -Files @{
+      'LazyUsedDep.psm1' = "function Get-LazyUsedDepTag { 'dep' }; Export-ModuleMember -Function Get-LazyUsedDepTag"
+    }
+    $null = New-HostCapFixturePlugin -Store $Store -Id 'Lazy.Used' -Fields @{
+      Activation   = "'Lazy'"
+      Dependencies = "@('Lazy.UsedDep')"
+      Modules      = "@('LazyUsed.psm1')"
+      Exports      = "@('Get-LazyWorkerInfo', 'glwi')"
+      Runtime      = "'Runtime.ps1'"
+      Defaults     = "'Defaults.psd1'"
     } -Files @{
       'LazyUsed.psm1' = @'
 $Script:DumplingsPluginConfiguration = @{ Prefix = 'module-default' }
@@ -595,7 +603,7 @@ function Get-LazyWorkerInfo {
     [string]$Value,
     [switch]$Upper
   )
-  $Out = "$($Script:DumplingsPluginConfiguration.Prefix):$Value"
+  $Out = "$($Script:DumplingsPluginConfiguration.Prefix):$(Get-LazyUsedDepTag):$Value"
   if ($Upper) { $Out.ToUpperInvariant() } else { $Out }
 }
 Set-Alias -Name 'glwi' -Value 'Get-LazyWorkerInfo'
@@ -657,8 +665,12 @@ Export-ModuleMember -Function Get-LazyExplicitMarker
     $OutputFile = Join-Path $Root 'result.txt'
     Set-Content -LiteralPath (Join-Path $TaskDir 'Script.ps1') @"
 param(`$Context)
+`$LoaderActive = Test-DumplingsPluginLoaderActive
 `$BeforeUsed = `$null -ne (Get-Module -Name LazyUsed)
 `$BeforeUnused = `$null -ne (Get-Module -Name LazyUnused)
+`$BareFailedCnf = `$false
+try { `$null = Get-LazyWorkerInfo -Value 'TooEarly' } catch [System.Management.Automation.CommandNotFoundException] { `$BareFailedCnf = `$true }
+Import-DumplingsPlugin -Id 'Lazy.Used'
 `$ViaModule = Invoke-SimpleLazyBridge -InputValue 'FromMod'
 `$ViaAlias = glwi -Value 'FromAlias' -Upper
 `$HostBlocked = `$false
@@ -670,7 +682,7 @@ try { Import-DumplingsPlugin -Id @('Lazy.Explicit', 'Unselected.Gpl') } catch { 
 `$ExplicitVal = Get-LazyExplicitMarker
 `$AfterUsed = `$null -ne (Get-Module -Name LazyUsed)
 `$AfterUnused = `$null -ne (Get-Module -Name LazyUnused)
-Set-Content -LiteralPath '$OutputFile' -Value "`$BeforeUsed|`$BeforeUnused|`$ViaModule|`$ViaAlias|`$HostBlocked|`$GplBlocked|`$AtomicUntouched|`$Imported|`$ExplicitVal|`$AfterUsed|`$AfterUnused"
+Set-Content -LiteralPath '$OutputFile' -Value "`$LoaderActive|`$BeforeUsed|`$BeforeUnused|`$BareFailedCnf|`$ViaModule|`$ViaAlias|`$HostBlocked|`$GplBlocked|`$AtomicUntouched|`$Imported|`$ExplicitVal|`$AfterUsed|`$AfterUnused"
 "@
 
     $OriginalCnf = $ExecutionContext.InvokeCommand.CommandNotFoundAction
@@ -683,10 +695,12 @@ Set-Content -LiteralPath '$OutputFile' -Value "`$BeforeUsed|`$BeforeUnused|`$Via
         )) {
         Remove-Item -LiteralPath $OutputFile -Force -ErrorAction SilentlyContinue
         & (Join-Path $CoreRoot 'Index.ps1') -Name @('Alpha') -Path $TasksRoot -PresetPath $Preset -ThrottleLimit $RunSpec.Limit -WorkerIsolation $RunSpec.Isolation -EnableWrite $false -EnableMessage $false -EnableSubmit $false -Dry
-        (Get-Content -LiteralPath $OutputFile -Raw).Trim() | Should -BeExactly 'False|False|cfg-prefix:FromMod|CFG-PREFIX:FROMALIAS|True|True|True|Lazy.Explicit|explicit-ok|True|False'
+        (Get-Content -LiteralPath $OutputFile -Raw).Trim() | Should -BeExactly 'True|False|False|True|cfg-prefix:dep:FromMod|CFG-PREFIX:DEP:FROMALIAS|True|True|True|Lazy.Explicit|explicit-ok|True|False'
         (Get-Module -Name LazyUsed) | Should -BeNullOrEmpty
+        (Get-Module -Name LazyUsedDep) | Should -BeNullOrEmpty
         (Get-Module -Name LazyUnused) | Should -BeNullOrEmpty
         (Get-Module -Name LazyExplicit) | Should -BeNullOrEmpty
+        (Test-DumplingsPluginLoaderActive) | Should -BeFalse
         $ExecutionContext.InvokeCommand.CommandNotFoundAction | Should -Be $OriginalCnf
       }
     } finally {
@@ -763,10 +777,8 @@ if (Test-Path -LiteralPath '$FailFlag') { throw 'Simulated Initialize.ps1 failur
       $Loaded = . (Join-Path $CoreRoot 'Libraries/Import-DumplingsPluginLoadPlan.ps1') -Plan $Plan -ActivationFilter Worker -AllowLazy $true -PassThru
 
       # 1. Declared Lazy plugin stays unloaded while Lazy.OmittedExports falls back to eager and pulls in Lazy.Dep
-      #    without tripping Lazy.Dep's own reservation, and already-loaded Lazy.Dep commands are omitted from LazyCommands.
-      $Loaded.LazyCommands['Get-LazyFirst'] | Should -BeExactly 'Lazy.Declared'
-      $Loaded.LazyCommands['Get-LazySecond'] | Should -BeExactly 'Lazy.Declared'
-      $Loaded.LazyCommands.ContainsKey('Get-LazyDepHelper') | Should -BeFalse
+      #    without tripping Lazy.Dep's own reservation.
+      ($Loaded.PSObject.Properties['LazyCommands']) | Should -BeNullOrEmpty
       (Get-Module -Name LazyDeclared) | Should -BeNullOrEmpty
       (Get-Module -Name LazyOmitted) | Should -Not -BeNullOrEmpty
       (Get-Module -Name LazyDep) | Should -Not -BeNullOrEmpty

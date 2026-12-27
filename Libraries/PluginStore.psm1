@@ -533,6 +533,17 @@ function Set-DumplingsActivePluginLoader {
   return $Previous
 }
 
+function Test-DumplingsPluginLoaderActive {
+  <#
+  .SYNOPSIS
+    Return true when an active Dumplings plugin demand loader is bound in the current runspace.
+  #>
+  [OutputType([bool])]
+  param ()
+
+  return ($null -ne $Script:ActivePluginLoaderState -and $null -ne $Script:ActivePluginLoaderState.Loader)
+}
+
 function Import-DumplingsPlugin {
   <#
   .SYNOPSIS
@@ -582,4 +593,4 @@ function Import-DumplingsPlugin {
 }
 
 Set-Alias -Name Import-DumplingsPluginLoadPlan -Value (Join-Path $PSScriptRoot 'Import-DumplingsPluginLoadPlan.ps1')
-Export-ModuleMember -Function Get-DumplingsPluginLoadPlan, Export-DumplingsPluginStore, Resolve-DumplingsTaskConfiguration, Read-DumplingsTaskConfiguration, Add-DumplingsTaskPluginSelection, Import-DumplingsPlugin, Set-DumplingsActivePluginLoader -Alias Import-DumplingsPluginLoadPlan
+Export-ModuleMember -Function Get-DumplingsPluginLoadPlan, Export-DumplingsPluginStore, Resolve-DumplingsTaskConfiguration, Read-DumplingsTaskConfiguration, Add-DumplingsTaskPluginSelection, Import-DumplingsPlugin, Set-DumplingsActivePluginLoader, Test-DumplingsPluginLoaderActive -Alias Import-DumplingsPluginLoadPlan

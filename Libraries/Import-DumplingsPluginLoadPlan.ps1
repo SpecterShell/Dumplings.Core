@@ -182,7 +182,6 @@ try {
     }
   }.GetNewClosure()
 
-  $DumplingsImportLazyCommands = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)
   foreach ($DumplingsImportEntry in $DumplingsImportFilteredEntries) {
     $DumplingsImportAct = $DumplingsImportEntry.Activation ?? 'Eager'
     if ($DumplingsImportAllowLazy -and $DumplingsImportAct -ceq 'Lazy') {
@@ -190,9 +189,6 @@ try {
         continue
       }
       if ($DumplingsImportEntry.Metadata -and $DumplingsImportEntry.Metadata.Contains('Exports')) {
-        foreach ($DumplingsImportExportName in @($DumplingsImportEntry.Metadata['Exports'])) {
-          $null = $DumplingsImportLazyCommands.TryAdd($DumplingsImportExportName, $DumplingsImportEntry.Id)
-        }
         continue
       }
       # Lazy plugin omitted declarative Exports; load dependencies and module eagerly without AST scanning.
@@ -243,13 +239,6 @@ try {
         try { Remove-Module -ModuleInfo $DumplingsImportModToRemove -Force -ErrorAction SilentlyContinue } catch { $null = $_ }
       }
       throw
-    }
-  }
-
-  # Keep LazyCommands restricted to commands whose owning plugin is still deferred.
-  foreach ($DumplingsImportLazyCmd in @($DumplingsImportLazyCommands.Keys)) {
-    if ($DumplingsImportLoadedSet.Contains($DumplingsImportLazyCommands[$DumplingsImportLazyCmd])) {
-      $null = $DumplingsImportLazyCommands.Remove($DumplingsImportLazyCmd)
     }
   }
 
@@ -369,7 +358,6 @@ try {
       LoadedPlugins = $DumplingsImportLoadedSet
       LoadedModules = $DumplingsImportLoadedModules
       LoadPlugin    = $DumplingsImportLoadOne
-      LazyCommands  = $DumplingsImportLazyCommands
     }
   }
 } finally {
@@ -378,7 +366,7 @@ try {
   DumplingsImportHostServices, DumplingsImportActivation, DumplingsImportAllowLazy, DumplingsImportSkipRuntimeIds, DumplingsImportSkipSet,
   DumplingsImportEntry, DumplingsImportEntryById, DumplingsImportLoadedSet, DumplingsImportLoadedModules,
   DumplingsImportPathComparer, DumplingsImportDeferredConfigs, DumplingsImportDeferredOwners,
-  DumplingsImportLazyReservations, DumplingsImportLazyCommands, DumplingsImportLazyCmd, DumplingsImportExportName,
+  DumplingsImportLazyReservations, DumplingsImportExportName,
   DumplingsImportReservedOwner, DumplingsImportDepId, DumplingsImportAddedMods, DumplingsImportAddedOwners,
   DumplingsImportPreExistingMods, DumplingsImportExisting, DumplingsImportOwnedCmd, DumplingsImportModIdx, DumplingsImportModToRemove,
   DumplingsImportEffectiveActivation, DumplingsImportIsDeferredLazy, DumplingsImportPrevLazyCtx,

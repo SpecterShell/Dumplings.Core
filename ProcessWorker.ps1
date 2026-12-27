@@ -64,8 +64,6 @@ $TaskProvidersInitialized = $false
 $WorkerHookContext = $null
 $HasPluginLoaderBinding = $false
 $PreviousPluginLoaderState = $null
-$HasLazyCommandHook = $false
-$PreviousCommandNotFoundAction = $null
 $SpawnedTasks = [Collections.Generic.List[object]]::new()
 $TaskExports = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::OrdinalIgnoreCase)
 $CoordinatorRpcBound = $false
@@ -135,32 +133,6 @@ try {
     $WorkerHookContext.PluginRegistry = $PluginLoad.Runtime.Registry
     $Global:DumplingsSessionStorage.PluginRuntime = $WorkerHookContext.PluginRuntime
     $Global:DumplingsSessionStorage.PluginRegistry = $WorkerHookContext.PluginRegistry
-  }
-  if ($PluginLoad.LazyCommands -and $PluginLoad.LazyCommands.Count -gt 0 -and $PluginLoad.LoadPlugin) {
-    $PreviousCommandNotFoundAction = $ExecutionContext.InvokeCommand.CommandNotFoundAction
-    $LazyCommandMap = $PluginLoad.LazyCommands
-    $LazyPluginLoader = $PluginLoad.LoadPlugin
-    $LazyResolving = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $PriorCnf = $PreviousCommandNotFoundAction
-    $ExecutionContext.InvokeCommand.CommandNotFoundAction = {
-      param($CommandName, $EventArgs)
-      $TargetPluginId = $null
-      if (-not [string]::IsNullOrEmpty($CommandName) -and $LazyCommandMap.TryGetValue($CommandName, [ref]$TargetPluginId) -and $LazyResolving.Add($CommandName)) {
-        try {
-          & $LazyPluginLoader $TargetPluginId
-          $Resolved = Get-Command -Name $CommandName -CommandType Function, Alias -ErrorAction Ignore | Select-Object -First 1
-          if ($Resolved) {
-            $EventArgs.Command = $Resolved
-            $EventArgs.StopSearch = $true
-            return
-          }
-        } finally {
-          $null = $LazyResolving.Remove($CommandName)
-        }
-      }
-      if ($null -ne $PriorCnf) { & $PriorCnf $CommandName $EventArgs }
-    }.GetNewClosure()
-    $HasLazyCommandHook = $true
   }
 
   $ProviderHookContext = [ordered]@{
@@ -356,7 +328,6 @@ try {
       PluginRuntime\Invoke-DumplingsPluginHook -Runtime $WorkerHookContext.PluginRuntime -Name 'worker:stopping' -Context $WorkerHookContext -Reverse
     }
   } catch { $null = $_ }
-  if ($HasLazyCommandHook) { $ExecutionContext.InvokeCommand.CommandNotFoundAction = $PreviousCommandNotFoundAction }
   if ($HasPluginLoaderBinding) {
     $null = PluginStore\Set-DumplingsActivePluginLoader `
       -Loader ($PreviousPluginLoaderState ? $PreviousPluginLoaderState.Loader : $null) `
