@@ -835,4 +835,39 @@ if (Test-Path -LiteralPath '$FailFlag') { throw 'Simulated Initialize.ps1 failur
       }
     }
   }
+
+  It 'preserves empty, singleton, and case-sensitive SelectedIds in Set-DumplingsActivePluginLoader and Test-DumplingsPluginSelected' {
+    $Calls = [Collections.Generic.List[string]]::new()
+    $Loader = { param([string]$Id) $Calls.Add($Id) }.GetNewClosure()
+
+    # No active loader -> Test-DumplingsPluginSelected returns $false.
+    $Saved = Set-DumplingsActivePluginLoader -Loader $null -SelectedIds $null
+    try {
+      (Test-DumplingsPluginLoaderActive) | Should -BeFalse
+      (Test-DumplingsPluginSelected -Id 'Alpha.Plugin') | Should -BeFalse
+
+      # Empty selection must stay an empty HashSet, NOT collapse to $null (unrestricted).
+      $null = Set-DumplingsActivePluginLoader -Loader $Loader -SelectedIds ([string[]]@())
+      (Test-DumplingsPluginLoaderActive) | Should -BeTrue
+      (Test-DumplingsPluginSelected -Id 'Alpha.Plugin') | Should -BeFalse
+      { Import-DumplingsPlugin -Id 'Alpha.Plugin' } | Should -Throw '*outside the active selection*'
+      $Calls.Count | Should -Be 0
+
+      # Singleton selection must stay a HashSet (exact case-sensitive match, no substring matching).
+      $null = Set-DumplingsActivePluginLoader -Loader $Loader -SelectedIds ([string[]]@('Alpha.Plugin'))
+      (Test-DumplingsPluginSelected -Id 'Alpha.Plugin') | Should -BeTrue
+      (Test-DumplingsPluginSelected -Id 'Alpha') | Should -BeFalse
+      (Test-DumplingsPluginSelected -Id 'alpha.plugin') | Should -BeFalse
+      { Import-DumplingsPlugin -Id 'Alpha' } | Should -Throw '*outside the active selection*'
+      { Import-DumplingsPlugin -Id 'alpha.plugin' } | Should -Throw '*outside the active selection*'
+      (Import-DumplingsPlugin -Id 'Alpha.Plugin' -PassThru) | Should -BeExactly 'Alpha.Plugin'
+      $Calls.Count | Should -Be 1
+
+      # Null SelectedIds means unrestricted selection for active loader.
+      $null = Set-DumplingsActivePluginLoader -Loader $Loader -SelectedIds $null
+      (Test-DumplingsPluginSelected -Id 'Any.Plugin') | Should -BeTrue
+    } finally {
+      $null = Set-DumplingsActivePluginLoader -Loader ($Saved ? $Saved.Loader : $null) -SelectedIds ($Saved ? $Saved.SelectedIds : $null)
+    }
+  }
 }

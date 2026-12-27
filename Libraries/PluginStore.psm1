@@ -520,10 +520,9 @@ function Set-DumplingsActivePluginLoader {
   if ($null -eq $Loader) {
     $Script:ActivePluginLoaderState = $null
   } else {
-    $CopiedSelectedIds = if ($null -ne $SelectedIds) {
-      [Collections.Generic.HashSet[string]]::new([string[]]@($SelectedIds), [StringComparer]::Ordinal)
-    } else {
-      $null
+    $CopiedSelectedIds = $null
+    if ($null -ne $SelectedIds) {
+      $CopiedSelectedIds = [Collections.Generic.HashSet[string]]::new([string[]]@($SelectedIds), [StringComparer]::Ordinal)
     }
     $Script:ActivePluginLoaderState = [pscustomobject]@{
       Loader      = $Loader
@@ -542,6 +541,25 @@ function Test-DumplingsPluginLoaderActive {
   param ()
 
   return ($null -ne $Script:ActivePluginLoaderState -and $null -ne $Script:ActivePluginLoaderState.Loader)
+}
+
+function Test-DumplingsPluginSelected {
+  <#
+  .SYNOPSIS
+    Return true when the given plugin ID is eligible in the active Dumplings plugin selection.
+  .PARAMETER Id
+    Case-sensitive plugin ID to test against the active selection.
+  #>
+  [OutputType([bool])]
+  param (
+    [Parameter(Mandatory, Position = 0)][string]$Id
+  )
+
+  if ([string]::IsNullOrWhiteSpace($Id)) { return $false }
+  $State = $Script:ActivePluginLoaderState
+  if ($null -eq $State -or $null -eq $State.Loader) { return $false }
+  if ($null -eq $State.SelectedIds) { return $true }
+  return $State.SelectedIds.Contains($Id)
 }
 
 function Import-DumplingsPlugin {
@@ -593,4 +611,4 @@ function Import-DumplingsPlugin {
 }
 
 Set-Alias -Name Import-DumplingsPluginLoadPlan -Value (Join-Path $PSScriptRoot 'Import-DumplingsPluginLoadPlan.ps1')
-Export-ModuleMember -Function Get-DumplingsPluginLoadPlan, Export-DumplingsPluginStore, Resolve-DumplingsTaskConfiguration, Read-DumplingsTaskConfiguration, Add-DumplingsTaskPluginSelection, Import-DumplingsPlugin, Set-DumplingsActivePluginLoader, Test-DumplingsPluginLoaderActive -Alias Import-DumplingsPluginLoadPlan
+Export-ModuleMember -Function Get-DumplingsPluginLoadPlan, Export-DumplingsPluginStore, Resolve-DumplingsTaskConfiguration, Read-DumplingsTaskConfiguration, Add-DumplingsTaskPluginSelection, Import-DumplingsPlugin, Set-DumplingsActivePluginLoader, Test-DumplingsPluginLoaderActive, Test-DumplingsPluginSelected -Alias Import-DumplingsPluginLoadPlan
