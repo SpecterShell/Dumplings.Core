@@ -242,20 +242,22 @@ function Get-DumplingsPluginLoadPlan {
   }
   $Selections = @($PluginRows | ForEach-Object Name)
   $DefaultsCache = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+  $LazyExportCache = [Collections.Concurrent.ConcurrentDictionary[string, object]]::new($(if ($IsWindows) { [StringComparer]::OrdinalIgnoreCase } else { [StringComparer]::Ordinal }))
   $Entries = @(Resolve-PluginLoadEntry -Catalog $Catalog -Selection $Selections -RuntimeOwner @($Instances.get_Values() | ForEach-Object Owner) -TaskOwner @($TaskDefaults.get_Values() | ForEach-Object Name) -DefaultsCache $DefaultsCache)
   [pscustomobject]@{
-    PresetPath    = $PresetPath
-    IncludedFiles = $Folded.IncludedFiles
-    PatchPaths    = $ResolvedPatchPaths
-    Entries       = $Entries
-    Directories   = @($Entries | ForEach-Object Directory)
-    Rows          = @($Rows.get_Values())
-    Groups        = $Groups
-    Instances     = $Instances
-    Catalog       = $Catalog
-    RowIndex      = $Rows
-    TaskDefaults  = $TaskDefaults
-    DefaultsCache = $DefaultsCache
+    PresetPath      = $PresetPath
+    IncludedFiles   = $Folded.IncludedFiles
+    PatchPaths      = $ResolvedPatchPaths
+    Entries         = $Entries
+    Directories     = @($Entries | ForEach-Object Directory)
+    Rows            = @($Rows.get_Values())
+    Groups          = $Groups
+    Instances       = $Instances
+    Catalog         = $Catalog
+    RowIndex        = $Rows
+    TaskDefaults    = $TaskDefaults
+    DefaultsCache   = $DefaultsCache
+    LazyExportCache = $LazyExportCache
   }
 }
 
@@ -478,21 +480,27 @@ function Add-DumplingsTaskPluginSelection {
   } else {
     [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
   }
+  $LazyExportCache = if ($Plan.PSObject.Properties['LazyExportCache'] -and $null -ne $Plan.LazyExportCache) {
+    $Plan.LazyExportCache
+  } else {
+    [Collections.Concurrent.ConcurrentDictionary[string, object]]::new($(if ($IsWindows) { [StringComparer]::OrdinalIgnoreCase } else { [StringComparer]::Ordinal }))
+  }
   $Entries = @(Resolve-PluginLoadEntry -Catalog $Plan.Catalog -Selection ($RootOwners + @($Owners)) -RuntimeOwner $RuntimeOwners -TaskOwner ($TaskOwners + @($Plan.TaskDefaults.get_Values() | ForEach-Object Name)) -DefaultsCache $DefaultsCache)
   # Worker imports are shared. Root lifecycle hooks remain restricted to root owners.
   [pscustomobject]@{
-    PresetPath    = $Plan.PresetPath
-    IncludedFiles = if ($Plan.PSObject.Properties['IncludedFiles']) { $Plan.IncludedFiles } else { @() }
-    PatchPaths    = $Plan.PatchPaths
-    Entries       = $Entries
-    Directories   = @($Entries | ForEach-Object Directory)
-    Rows          = $Plan.Rows
-    Groups        = $Plan.Groups
-    Instances     = $Plan.Instances
-    Catalog       = $Plan.Catalog
-    RowIndex      = $Plan.RowIndex
-    TaskDefaults  = $Plan.TaskDefaults
-    DefaultsCache = $DefaultsCache
+    PresetPath      = $Plan.PresetPath
+    IncludedFiles   = if ($Plan.PSObject.Properties['IncludedFiles']) { $Plan.IncludedFiles } else { @() }
+    PatchPaths      = $Plan.PatchPaths
+    Entries         = $Entries
+    Directories     = @($Entries | ForEach-Object Directory)
+    Rows            = $Plan.Rows
+    Groups          = $Plan.Groups
+    Instances       = $Plan.Instances
+    Catalog         = $Plan.Catalog
+    RowIndex        = $Plan.RowIndex
+    TaskDefaults    = $Plan.TaskDefaults
+    DefaultsCache   = $DefaultsCache
+    LazyExportCache = $LazyExportCache
   }
 }
 

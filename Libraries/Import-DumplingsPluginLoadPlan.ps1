@@ -99,100 +99,297 @@ try {
     }
     & $Collect $TargetId
     foreach ($Id in $Stack) {
-      if (!$DumplingsImportLoadedSet.Add($Id)) { continue }
+      if ($DumplingsImportLoadedSet.Contains($Id)) { continue }
       $Item = $DumplingsImportEntryById[$Id]
-      foreach ($ModulePath in $Item.Modules) {
-        $LoadedMods = @(Import-Module -Name $ModulePath -Global -PassThru -ErrorAction Stop)
-        foreach ($LoadedMod in $LoadedMods) {
-          $DumplingsImportLoadedModules.Add($LoadedMod)
-          if ($LoadedMod.Path) {
-            $DeferredApplier = $null
-            if ($DumplingsImportDeferredConfigs.TryGetValue($LoadedMod.Path, [ref]$DeferredApplier)) {
-              $null = $DumplingsImportDeferredConfigs.Remove($LoadedMod.Path)
-              & $DeferredApplier $LoadedMod
+      $AddedModules = [Collections.Generic.List[Management.Automation.PSModuleInfo]]::new()
+      $AddedCommandOwners = [Collections.Generic.List[string]]::new()
+      $PoppedDeferredConfigs = [Collections.Generic.List[object]]::new()
+      try {
+        foreach ($ModulePath in $Item.Modules) {
+          $PreExistingMods = [Collections.Generic.HashSet[object]]::new([Collections.Generic.ReferenceEqualityComparer]::Instance)
+          foreach ($ExistingMod in (Get-Module)) { $null = $PreExistingMods.Add($ExistingMod) }
+          $LoadedMods = @(Import-Module -Name $ModulePath -Global -PassThru -ErrorAction Stop)
+          foreach ($LoadedMod in $LoadedMods) {
+            if (-not $PreExistingMods.Contains($LoadedMod)) {
+              $AddedModules.Add($LoadedMod)
+              $DumplingsImportLoadedModules.Add($LoadedMod)
             }
-          }
-          if ($Item.Metadata) {
-            foreach ($CmdName in $LoadedMod.ExportedCommands.Keys) {
-              if (!$DumplingsImportCommandOwners.TryAdd($CmdName, $Item.Id)) {
-                throw "Command '$CmdName' is exported by more than one selected implementation module."
+            if ($LoadedMod.Path) {
+              $DeferredApplier = $null
+              if ($DumplingsImportDeferredConfigs.TryGetValue($LoadedMod.Path, [ref]$DeferredApplier)) {
+                $null = $DumplingsImportDeferredConfigs.Remove($LoadedMod.Path)
+                $PoppedDeferredConfigs.Add([pscustomobject]@{ Path = $LoadedMod.Path; Applier = $DeferredApplier })
+                & $DeferredApplier $LoadedMod
+              }
+            }
+            if ($Item.Metadata) {
+              foreach ($CmdName in $LoadedMod.ExportedCommands.Keys) {
+                if (!$DumplingsImportCommandOwners.TryAdd($CmdName, $Item.Id)) {
+                  throw "Command '$CmdName' is exported by more than one selected implementation module."
+                }
+                $AddedCommandOwners.Add($CmdName)
               }
             }
           }
         }
-      }
-      if ($Item.Initialize) {
-        $TaskProvPath = [IO.Path]::GetFullPath((Join-Path $DumplingsImportCoreLibraries 'TaskProviders.psm1'))
-        if (Get-Module -All | Where-Object Path -EQ $TaskProvPath) {
-          Import-Module -Name $TaskProvPath -Scope Local -ErrorAction SilentlyContinue
+        if ($Item.Initialize) {
+          $TaskProvPath = [IO.Path]::GetFullPath((Join-Path $DumplingsImportCoreLibraries 'TaskProviders.psm1'))
+          if (Get-Module -All | Where-Object Path -EQ $TaskProvPath) {
+            Import-Module -Name $TaskProvPath -Scope Local -ErrorAction SilentlyContinue
+          }
+          $null = . $Item.Initialize
         }
-        $null = . $Item.Initialize
+        $null = $DumplingsImportLoadedSet.Add($Id)
+      } catch {
+        # Roll back loader bookkeeping for this failed plugin load so retries do not
+        # hit duplicate-owner collisions or miss deferred module configuration.
+        foreach ($OwnedCmd in $AddedCommandOwners) {
+          $null = $DumplingsImportCommandOwners.Remove($OwnedCmd)
+        }
+        foreach ($DeferredEntry in $PoppedDeferredConfigs) {
+          $DumplingsImportDeferredConfigs[$DeferredEntry.Path] = $DeferredEntry.Applier
+        }
+        for ($ModIdx = $AddedModules.Count - 1; $ModIdx -ge 0; $ModIdx--) {
+          $ModToRemove = $AddedModules[$ModIdx]
+          $null = $DumplingsImportLoadedModules.Remove($ModToRemove)
+          try { Remove-Module -ModuleInfo $ModToRemove -Force -ErrorAction SilentlyContinue } catch { $null = $_ }
+        }
+        throw
       }
     }
+  }.GetNewClosure()
+
+  $DumplingsImportLazyExportCache = if ($DumplingsImportPlan -is [Collections.IDictionary]) {
+    if ($DumplingsImportPlan.Contains('LazyExportCache') -and $null -ne $DumplingsImportPlan['LazyExportCache']) {
+      $DumplingsImportPlan['LazyExportCache']
+    } else { $null }
+  } else {
+    try { $DumplingsImportPlan.LazyExportCache } catch [Management.Automation.PropertyNotFoundException] { $null }
+  }
+  if ($null -eq $DumplingsImportLazyExportCache) {
+    $DumplingsImportLazyExportCache = [Collections.Concurrent.ConcurrentDictionary[string, object]]::new($DumplingsImportPathComparer)
+  }
+  $DumplingsImportExtractStaticExports = {
+    param([string]$ModuleFilePath)
+    $CachedExport = $null
+    if ($DumplingsImportLazyExportCache.TryGetValue($ModuleFilePath, [ref]$CachedExport)) {
+      return $CachedExport
+    }
+    $Names = [Collections.Generic.List[string]]::new()
+    if (-not [IO.File]::Exists($ModuleFilePath)) {
+      $EmptyRes = [pscustomobject]@{ Resolved = $true; Names = $Names.ToArray() }
+      $DumplingsImportLazyExportCache[$ModuleFilePath] = $EmptyRes
+      return $EmptyRes
+    }
+    if ($ModuleFilePath.EndsWith('.psd1', [StringComparison]::OrdinalIgnoreCase)) {
+      $Mf = Import-PowerShellDataFile -LiteralPath $ModuleFilePath -ErrorAction Stop
+      if ((-not $Mf.ContainsKey('FunctionsToExport') -or -not $Mf.ContainsKey('AliasesToExport')) -and ($Mf.ContainsKey('RootModule') -or $Mf.ContainsKey('NestedModules'))) {
+        $OmittedRes = [pscustomobject]@{ Resolved = $false; Names = @() }
+        $DumplingsImportLazyExportCache[$ModuleFilePath] = $OmittedRes
+        return $OmittedRes
+      }
+      foreach ($ExportKey in 'FunctionsToExport', 'AliasesToExport') {
+        if (-not $Mf.ContainsKey($ExportKey)) { continue }
+        $Val = $Mf[$ExportKey]
+        if ($null -eq $Val) { continue }
+        foreach ($ExportName in @($Val)) {
+          if ($ExportName -isnot [string] -or $ExportName.IndexOfAny([char[]]@('*', '?', '[', ']')) -ge 0) {
+            $DynRes = [pscustomobject]@{ Resolved = $false; Names = @() }
+            $DumplingsImportLazyExportCache[$ModuleFilePath] = $DynRes
+            return $DynRes
+          }
+          if ($ExportName -cmatch '^[A-Za-z][A-Za-z0-9_-]*$') {
+            $Names.Add($ExportName)
+          }
+        }
+      }
+      $PsdRes = [pscustomobject]@{ Resolved = $true; Names = $Names.ToArray() }
+      $DumplingsImportLazyExportCache[$ModuleFilePath] = $PsdRes
+      return $PsdRes
+    }
+
+    $ParseTokens = $null
+    $ParseErrors = $null
+    $Ast = [Management.Automation.Language.Parser]::ParseFile($ModuleFilePath, [ref]$ParseTokens, [ref]$ParseErrors)
+    if ($null -eq $Ast -or ($ParseErrors -and $ParseErrors.Count -gt 0)) {
+      $ErrRes = [pscustomobject]@{ Resolved = $false; Names = @() }
+      $DumplingsImportLazyExportCache[$ModuleFilePath] = $ErrRes
+      return $ErrRes
+    }
+
+    $ExtractStaticStrings = {
+      param($ExprAst, [Collections.Generic.List[string]]$Target, [bool]$AllowFunctionWildcard)
+      if ($null -eq $ExprAst) { return $false }
+      if ($ExprAst -is [Management.Automation.Language.StringConstantExpressionAst]) {
+        $Text = $ExprAst.Value
+        if ([string]::IsNullOrWhiteSpace($Text)) { return $false }
+        if ($Text.IndexOfAny([char[]]@('*', '?', '[', ']')) -ge 0) {
+          if (-not $AllowFunctionWildcard) { return $false }
+          $Wild = [Management.Automation.WildcardPattern]::new($Text, [Management.Automation.WildcardOptions]::IgnoreCase)
+          foreach ($Stmt in @($Ast.EndBlock.Statements)) {
+            if ($Stmt -is [Management.Automation.Language.FunctionDefinitionAst] -and
+              $Stmt.Name -cmatch '^[A-Za-z][A-Za-z0-9_-]*$' -and
+              $Wild.IsMatch($Stmt.Name)) {
+              $Target.Add($Stmt.Name)
+            }
+          }
+          return $true
+        }
+        if ($Text -cmatch '^[A-Za-z][A-Za-z0-9_-]*$') { $Target.Add($Text) }
+        return $true
+      }
+      if ($ExprAst -is [Management.Automation.Language.ArrayLiteralAst]) {
+        foreach ($Elem in $ExprAst.Elements) {
+          if (-not (& $ExtractStaticStrings $Elem $Target $AllowFunctionWildcard)) { return $false }
+        }
+        return $true
+      }
+      if ($ExprAst -is [Management.Automation.Language.ParenExpressionAst]) {
+        $Inner = $ExprAst.Pipeline.GetPureExpression()
+        if ($null -eq $Inner) { return $false }
+        return (& $ExtractStaticStrings $Inner $Target $AllowFunctionWildcard)
+      }
+      if ($ExprAst -is [Management.Automation.Language.ArrayExpressionAst]) {
+        $Stmts = @($ExprAst.SubExpression.Statements)
+        if ($Stmts.Count -eq 0) { return $true }
+        foreach ($Stmt in $Stmts) {
+          if ($Stmt -isnot [Management.Automation.Language.PipelineAst]) { return $false }
+          $Inner = $Stmt.GetPureExpression()
+          if ($null -eq $Inner -or -not (& $ExtractStaticStrings $Inner $Target $AllowFunctionWildcard)) { return $false }
+        }
+        return $true
+      }
+      return $false
+    }
+
+    $ExportCalls = @($Ast.FindAll({
+          param($Node)
+          $Node -is [Management.Automation.Language.CommandAst] -and
+          $Node.GetCommandName() -ieq 'Export-ModuleMember'
+        }, $true))
+    if ($ExportCalls.Count -gt 0) {
+      foreach ($Call in $ExportCalls) {
+        $Elems = $Call.CommandElements
+        $ActiveParam = 'Function'
+        for ($Idx = 1; $Idx -lt $Elems.Count; $Idx++) {
+          $El = $Elems[$Idx]
+          if ($El -is [Management.Automation.Language.CommandParameterAst]) {
+            $PName = $El.ParameterName
+            $NormalizedParam = if ('Function'.StartsWith($PName, [StringComparison]::OrdinalIgnoreCase)) { 'Function' }
+            elseif ('Alias'.StartsWith($PName, [StringComparison]::OrdinalIgnoreCase)) { 'Alias' }
+            elseif ('Variable'.StartsWith($PName, [StringComparison]::OrdinalIgnoreCase)) { 'Variable' }
+            elseif ('Cmdlet'.StartsWith($PName, [StringComparison]::OrdinalIgnoreCase)) { 'Cmdlet' }
+            else {
+              $UnkRes = [pscustomobject]@{ Resolved = $false; Names = @() }
+              $DumplingsImportLazyExportCache[$ModuleFilePath] = $UnkRes
+              return $UnkRes
+            }
+
+            if ($null -ne $El.Argument) {
+              if ($NormalizedParam -ceq 'Function' -or $NormalizedParam -ceq 'Alias') {
+                if (-not (& $ExtractStaticStrings $El.Argument $Names ($NormalizedParam -ceq 'Function'))) {
+                  $DynArgRes = [pscustomobject]@{ Resolved = $false; Names = @() }
+                  $DumplingsImportLazyExportCache[$ModuleFilePath] = $DynArgRes
+                  return $DynArgRes
+                }
+              }
+              $ActiveParam = $null
+            } else {
+              $ActiveParam = $NormalizedParam
+            }
+            continue
+          }
+          if ($ActiveParam -ceq 'Function' -or $ActiveParam -ceq 'Alias') {
+            if (-not (& $ExtractStaticStrings $El $Names ($ActiveParam -ceq 'Function'))) {
+              $DynPosRes = [pscustomobject]@{ Resolved = $false; Names = @() }
+              $DumplingsImportLazyExportCache[$ModuleFilePath] = $DynPosRes
+              return $DynPosRes
+            }
+          }
+        }
+      }
+      $CallRes = [pscustomobject]@{ Resolved = $true; Names = $Names.ToArray() }
+      $DumplingsImportLazyExportCache[$ModuleFilePath] = $CallRes
+      return $CallRes
+    }
+
+    # No Export-ModuleMember call: PowerShell exports all top-level functions in the module.
+    foreach ($Stmt in @($Ast.EndBlock.Statements)) {
+      if ($Stmt -is [Management.Automation.Language.FunctionDefinitionAst] -and $Stmt.Name -cmatch '^[A-Za-z][A-Za-z0-9_-]*$') {
+        $Names.Add($Stmt.Name)
+      }
+    }
+    $FnRes = [pscustomobject]@{ Resolved = $true; Names = $Names.ToArray() }
+    $DumplingsImportLazyExportCache[$ModuleFilePath] = $FnRes
+    return $FnRes
   }.GetNewClosure()
 
   $DumplingsImportLazyCommands = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)
   foreach ($DumplingsImportEntry in $DumplingsImportFilteredEntries) {
     $DumplingsImportAct = $DumplingsImportEntry.Activation ?? 'Eager'
     if ($DumplingsImportAllowLazy -and $DumplingsImportAct -ceq 'Lazy') {
+      $DumplingsImportEntryExports = [Collections.Generic.List[string]]::new()
+      $DumplingsImportExportsResolved = $true
       foreach ($DumplingsImportLazyMod in $DumplingsImportEntry.Modules) {
-        if (-not [IO.File]::Exists($DumplingsImportLazyMod)) { continue }
-        if ($DumplingsImportLazyMod.EndsWith('.psd1', [StringComparison]::OrdinalIgnoreCase)) {
-          $DumplingsImportLazyMf = Import-PowerShellDataFile -LiteralPath $DumplingsImportLazyMod -ErrorAction Stop
-          foreach ($DumplingsImportExportKey in 'FunctionsToExport', 'AliasesToExport') {
-            if ($DumplingsImportLazyMf.ContainsKey($DumplingsImportExportKey)) {
-              foreach ($DumplingsImportExportName in @($DumplingsImportLazyMf[$DumplingsImportExportKey])) {
-                if ($DumplingsImportExportName -is [string] -and $DumplingsImportExportName -cmatch '^[A-Za-z][A-Za-z0-9_-]*$') {
-                  $null = $DumplingsImportLazyCommands.TryAdd($DumplingsImportExportName, $DumplingsImportEntry.Id)
-                }
-              }
-            }
-          }
-          continue
+        $DumplingsImportScan = & $DumplingsImportExtractStaticExports $DumplingsImportLazyMod
+        if (-not $DumplingsImportScan.Resolved) {
+          $DumplingsImportExportsResolved = $false
+          break
         }
-        $DumplingsImportLazyText = [IO.File]::ReadAllText($DumplingsImportLazyMod)
-        $DumplingsImportExportIdx = $DumplingsImportLazyText.IndexOf('Export-ModuleMember', [StringComparison]::OrdinalIgnoreCase)
-        if ($DumplingsImportExportIdx -ge 0) {
-          $DumplingsImportExportSlice = $DumplingsImportLazyText.Substring($DumplingsImportExportIdx)
-          foreach ($DumplingsImportMatch in [regex]::Matches($DumplingsImportExportSlice, '(?ms)^\s*Export-ModuleMember\b(?:[^;\r\n(]|\([^)]*\)|`\r?\n)*')) {
-            $DumplingsImportStmt = $DumplingsImportMatch.Value
-            foreach ($DumplingsImportFlag in 'Function', 'Alias') {
-              $DumplingsImportFm = [regex]::Match($DumplingsImportStmt, "(?ms)-$DumplingsImportFlag\s+(?<Val>@?\([^)]*\)|.+?)(?=\s+-(?:Function|Alias|Variable|Cmdlet)\b|$)")
-              if ($DumplingsImportFm.Success) {
-                $DumplingsImportRaw = $DumplingsImportFm.Groups['Val'].Value -replace '`', ''
-                foreach ($DumplingsImportTok in ($DumplingsImportRaw -split '[,\s@()\r\n]+')) {
-                  $DumplingsImportClean = $DumplingsImportTok.Trim("'", '"')
-                  if ($DumplingsImportClean -cmatch '^[A-Za-z][A-Za-z0-9_-]*$') {
-                    $null = $DumplingsImportLazyCommands.TryAdd($DumplingsImportClean, $DumplingsImportEntry.Id)
-                  }
-                }
-              }
-            }
-          }
-        } else {
-          foreach ($DumplingsImportFnMatch in [regex]::Matches($DumplingsImportLazyText, '(?m)^function\s+([A-Za-z][A-Za-z0-9_-]*)\b')) {
-            $null = $DumplingsImportLazyCommands.TryAdd($DumplingsImportFnMatch.Groups[1].Value, $DumplingsImportEntry.Id)
-          }
+        foreach ($DumplingsImportExportName in $DumplingsImportScan.Names) {
+          $DumplingsImportEntryExports.Add($DumplingsImportExportName)
         }
       }
-      continue
+      if ($DumplingsImportExportsResolved) {
+        foreach ($DumplingsImportExportName in $DumplingsImportEntryExports) {
+          $null = $DumplingsImportLazyCommands.TryAdd($DumplingsImportExportName, $DumplingsImportEntry.Id)
+        }
+        continue
+      }
+      # Dynamic or wildcard exports cannot be determined statically; load dependencies and module eagerly.
+      foreach ($DumplingsImportDepId in $DumplingsImportEntry.Requires) {
+        if ($DumplingsImportEntryById.ContainsKey($DumplingsImportDepId)) {
+          & $DumplingsImportLoadOne $DumplingsImportDepId
+        }
+      }
     }
     # Load in caller scope so initializer-defined classes and functions remain visible to callers.
-    if (!$DumplingsImportLoadedSet.Add($DumplingsImportEntry.Id)) { continue }
-    foreach ($DumplingsImportModule in $DumplingsImportEntry.Modules) {
-      $DumplingsImportLoadedBatch = @(Import-Module -Name $DumplingsImportModule -Global -PassThru -ErrorAction Stop)
-      foreach ($DumplingsImportLoadedModule in $DumplingsImportLoadedBatch) {
-        $DumplingsImportLoadedModules.Add($DumplingsImportLoadedModule)
-        if ($DumplingsImportEntry.Metadata) {
-          foreach ($DumplingsImportCommand in $DumplingsImportLoadedModule.ExportedCommands.Keys) {
-            if (!$DumplingsImportCommandOwners.TryAdd($DumplingsImportCommand, $DumplingsImportEntry.Id)) {
-              throw "Command '$DumplingsImportCommand' is exported by more than one selected implementation module."
+    if ($DumplingsImportLoadedSet.Contains($DumplingsImportEntry.Id)) { continue }
+    $DumplingsImportAddedMods = [Collections.Generic.List[Management.Automation.PSModuleInfo]]::new()
+    $DumplingsImportAddedOwners = [Collections.Generic.List[string]]::new()
+    try {
+      foreach ($DumplingsImportModule in $DumplingsImportEntry.Modules) {
+        $DumplingsImportPreExistingMods = [Collections.Generic.HashSet[object]]::new([Collections.Generic.ReferenceEqualityComparer]::Instance)
+        foreach ($DumplingsImportExisting in (Get-Module)) { $null = $DumplingsImportPreExistingMods.Add($DumplingsImportExisting) }
+        $DumplingsImportLoadedBatch = @(Import-Module -Name $DumplingsImportModule -Global -PassThru -ErrorAction Stop)
+        foreach ($DumplingsImportLoadedModule in $DumplingsImportLoadedBatch) {
+          if (-not $DumplingsImportPreExistingMods.Contains($DumplingsImportLoadedModule)) {
+            $DumplingsImportAddedMods.Add($DumplingsImportLoadedModule)
+            $DumplingsImportLoadedModules.Add($DumplingsImportLoadedModule)
+          }
+          if ($DumplingsImportEntry.Metadata) {
+            foreach ($DumplingsImportCommand in $DumplingsImportLoadedModule.ExportedCommands.Keys) {
+              if (!$DumplingsImportCommandOwners.TryAdd($DumplingsImportCommand, $DumplingsImportEntry.Id)) {
+                throw "Command '$DumplingsImportCommand' is exported by more than one selected implementation module."
+              }
+              $DumplingsImportAddedOwners.Add($DumplingsImportCommand)
             }
           }
         }
       }
+      if ($DumplingsImportEntry.Initialize) { $null = . $DumplingsImportEntry.Initialize }
+      $null = $DumplingsImportLoadedSet.Add($DumplingsImportEntry.Id)
+    } catch {
+      foreach ($DumplingsImportOwnedCmd in $DumplingsImportAddedOwners) {
+        $null = $DumplingsImportCommandOwners.Remove($DumplingsImportOwnedCmd)
+      }
+      for ($DumplingsImportModIdx = $DumplingsImportAddedMods.Count - 1; $DumplingsImportModIdx -ge 0; $DumplingsImportModIdx--) {
+        $DumplingsImportModToRemove = $DumplingsImportAddedMods[$DumplingsImportModIdx]
+        $null = $DumplingsImportLoadedModules.Remove($DumplingsImportModToRemove)
+        try { Remove-Module -ModuleInfo $DumplingsImportModToRemove -Force -ErrorAction SilentlyContinue } catch { $null = $_ }
+      }
+      throw
     }
-    if ($DumplingsImportEntry.Initialize) { $null = . $DumplingsImportEntry.Initialize }
   }
 
   $DumplingsImportSkipSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -319,10 +516,10 @@ try {
   DumplingsImportHostServices, DumplingsImportActivation, DumplingsImportAllowLazy, DumplingsImportSkipRuntimeIds, DumplingsImportSkipSet,
   DumplingsImportEntry, DumplingsImportEntryById, DumplingsImportLoadedSet, DumplingsImportLoadedModules,
   DumplingsImportPathComparer, DumplingsImportDeferredConfigs, DumplingsImportDeferredOwners,
-  DumplingsImportLazyCommands, DumplingsImportLazyMod, DumplingsImportLazyMf, DumplingsImportExportKey,
-  DumplingsImportExportName, DumplingsImportLazyText, DumplingsImportExportIdx, DumplingsImportExportSlice,
-  DumplingsImportMatch, DumplingsImportStmt, DumplingsImportFlag, DumplingsImportFm, DumplingsImportRaw,
-  DumplingsImportTok, DumplingsImportClean, DumplingsImportFnMatch,
+  DumplingsImportLazyCommands, DumplingsImportLazyMod, DumplingsImportLazyExportCache, DumplingsImportExtractStaticExports,
+  DumplingsImportEntryExports, DumplingsImportExportsResolved, DumplingsImportScan, DumplingsImportExportName,
+  DumplingsImportDepId, DumplingsImportAddedMods, DumplingsImportAddedOwners, DumplingsImportPreExistingMods,
+  DumplingsImportExisting, DumplingsImportOwnedCmd, DumplingsImportModIdx, DumplingsImportModToRemove,
   DumplingsImportEffectiveActivation, DumplingsImportIsDeferredLazy, DumplingsImportPrevLazyCtx,
   DumplingsImportAllowedMods, DumplingsImportModPath,
   DumplingsImportSelectedIds, DumplingsImportQueue, DumplingsImportAct, DumplingsImportInclude,
