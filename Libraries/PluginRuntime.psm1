@@ -142,6 +142,7 @@ class DumplingsPluginRuntime : IDisposable {
   hidden [Collections.Specialized.OrderedDictionary]$Groups
   hidden [Collections.Generic.List[DumplingsPluginContext]]$Contexts = [Collections.Generic.List[DumplingsPluginContext]]::new()
   hidden [scriptblock]$ModuleLoader
+  hidden [Collections.Generic.List[scriptblock]]$DisposeCallbacks = [Collections.Generic.List[scriptblock]]::new()
 
   DumplingsPluginRuntime([object]$Realm, [object]$Parent) {
     $this.Realm = $Realm
@@ -234,6 +235,12 @@ class DumplingsPluginRuntime : IDisposable {
     $this.Contexts.Clear()
   }
 
+  [void] OnDispose([scriptblock]$Callback) {
+    $this.AssertOpen()
+    if ($null -eq $Callback) { throw [ArgumentNullException]::new('Callback') }
+    $this.DisposeCallbacks.Add($Callback)
+  }
+
   [void] Dispose() {
     $this.AssertOwner()
     if ($this.Disposed) { return }
@@ -254,6 +261,10 @@ class DumplingsPluginRuntime : IDisposable {
     } finally {
       $this.DetachAllContexts()
       $this.ModuleLoader = $null
+      for ($i = $this.DisposeCallbacks.Count - 1; $i -ge 0; $i--) {
+        try { & $this.DisposeCallbacks[$i] } catch { $null = $_ }
+      }
+      $this.DisposeCallbacks.Clear()
     }
   }
 }

@@ -123,9 +123,31 @@ Describe 'Canonical plugin descriptor metadata' {
     @{ Case = 'a scalar module path'; Omit = @(); Fields = @{ Modules = "'Fixture.psm1'" } }
     @{ Case = 'a non-module entry'; Omit = @(); Fields = @{ Modules = "@('Fixture.ps1')" } }
     @{ Case = 'a noncanonical runtime filename'; Omit = @(); Fields = @{ Runtime = "'runtime.ps1'" } }
+    @{ Case = 'a scalar Exports entry'; Omit = @(); Fields = @{ Modules = "@('Fixture.psm1')"; Exports = "'Get-Fixture'" } }
+    @{ Case = 'a wildcard Exports entry'; Omit = @(); Fields = @{ Modules = "@('Fixture.psm1')"; Exports = "@('Get-*')" } }
+    @{ Case = 'a case-insensitive duplicate Exports entry'; Omit = @(); Fields = @{ Modules = "@('Fixture.psm1')"; Exports = "@('Get-Fixture', 'get-fixture')" } }
+    @{ Case = 'nonempty Exports on a moduleless plugin'; Omit = @(); Fields = @{ Modules = '@()'; Exports = "@('Get-Fixture')" } }
   ) {
     $Owner = New-DescriptorFixture $Store DescriptorFixture -Omit $Omit -Fields $Fields
     { Read-DumplingsPluginDescriptor -Path (Join-Path $Owner 'Plugin.psd1') } | Should -Throw '*Plugin.psd1*'
+  }
+
+  It 'accepts valid declarative Exports and empty Exports on moduleless plugins' {
+    $WithMod = New-DescriptorFixture $Store DescriptorWithExports -Fields @{
+      Activation = "'Lazy'"
+      Modules    = "@('Fixture.psm1')"
+      Exports    = "@('Get-Fixture', 'gfix')"
+    }
+    $Desc1 = Read-DumplingsPluginDescriptor -Path (Join-Path $WithMod 'Plugin.psd1')
+    $Desc1.Exports | Should -BeExactly @('Get-Fixture', 'gfix')
+
+    $NoMod = New-DescriptorFixture $Store DescriptorEmptyExports -Fields @{
+      Activation = "'Lazy'"
+      Modules    = '@()'
+      Exports    = '@()'
+    }
+    $Desc2 = Read-DumplingsPluginDescriptor -Path (Join-Path $NoMod 'Plugin.psd1')
+    @($Desc2.Exports) | Should -BeNullOrEmpty
   }
 
   It 'rejects invalid module path <ModulePath>' -ForEach @(

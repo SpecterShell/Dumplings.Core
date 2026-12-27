@@ -249,7 +249,10 @@ $Context.CurrentState.ChildPid = $PID
     Set-Content -LiteralPath (Join-Path $Slow 'Config.yaml') 'Type: SimpleTask'
     Set-Content -LiteralPath (Join-Path $Slow 'Script.ps1') @'
 param($Context)
-Set-Content -LiteralPath (Join-Path $Global:DumplingsOutput 'slow-pid.txt') "$PID"
+$PidTmp = Join-Path $Global:DumplingsOutput 'slow-pid.tmp'
+$PidOut = Join-Path $Global:DumplingsOutput 'slow-pid.txt'
+[IO.File]::WriteAllText($PidTmp, "$PID")
+[IO.File]::Move($PidTmp, $PidOut, $true)
 Start-Sleep -Seconds 30
 '@
     Set-Content -LiteralPath (Join-Path $Blocked 'Config.yaml') "Type: SimpleTask`nDependsOn: Slow"

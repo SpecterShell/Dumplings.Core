@@ -38,7 +38,7 @@ function Read-DumplingsPluginDescriptor {
   if ($File -isnot [IO.FileInfo] -or $File.Name -cne 'Plugin.psd1') { throw "Expected Plugin.psd1, not '$Path'." }
   $Descriptor = Import-PowerShellDataFile -LiteralPath $File.FullName -ErrorAction Stop
   $Required = @('Id', 'Version', 'Description', 'License', 'PowerShellVersion', 'Dependencies', 'Modules')
-  $Optional = @('Initialize', 'Runtime', 'Defaults', 'ConfigSchema', 'TaskType', 'Activation')
+  $Optional = @('Initialize', 'Runtime', 'Defaults', 'ConfigSchema', 'TaskType', 'Activation', 'Exports')
   foreach ($Key in $Descriptor.get_Keys()) {
     if ($Key -cnotin ($Required + $Optional)) { throw "Unknown plugin descriptor field '$Key' in '$Path'." }
   }
@@ -87,6 +87,21 @@ function Read-DumplingsPluginDescriptor {
   if ($Descriptor.Contains('Activation') -and ($Descriptor.Activation -isnot [string] -or
       $Descriptor.Activation -cnotin 'Eager', 'Lazy', 'Host')) {
     throw "Plugin descriptor 'Activation' must be Eager, Lazy, or Host in '$Path'."
+  }
+  if ($Descriptor.Contains('Exports')) {
+    if ($Descriptor.Exports -isnot [array]) {
+      throw "Plugin descriptor 'Exports' must be an array in '$Path'."
+    }
+    if ($Descriptor.Modules.Count -eq 0 -and $Descriptor.Exports.Count -gt 0) {
+      throw "Plugin descriptor 'Exports' must be omitted or empty when 'Modules' is empty in '$Path'."
+    }
+    $SeenExports = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($ExportName in $Descriptor.Exports) {
+      if ($ExportName -isnot [string] -or [string]::IsNullOrWhiteSpace($ExportName) -or
+        $ExportName -cnotmatch '\A[A-Za-z][A-Za-z0-9_-]*\z' -or !$SeenExports.Add($ExportName)) {
+        throw "Plugin descriptor 'Exports' requires distinct valid command names in '$Path'."
+      }
+    }
   }
   if ($Descriptor.Contains('TaskType') -and ($Descriptor.TaskType -isnot [string] -or
       $Descriptor.TaskType -cnotmatch '\A[A-Za-z][A-Za-z0-9.-]*\z' -or !$Descriptor.Contains('Initialize'))) {

@@ -62,6 +62,8 @@ $PluginLoad = $null
 $TaskRuntime = $null
 $TaskProvidersInitialized = $false
 $WorkerHookContext = $null
+$HasPluginLoaderBinding = $false
+$PreviousPluginLoaderState = $null
 $HasLazyCommandHook = $false
 $PreviousCommandNotFoundAction = $null
 $SpawnedTasks = [Collections.Generic.List[object]]::new()
@@ -124,6 +126,10 @@ try {
   $TaskProvidersInitialized = $true
   $PluginLoad = . (Join-Path $Init.CorePath 'Libraries/Import-DumplingsPluginLoadPlan.ps1') `
     -Plan $PluginPlan -Scope $WorkerScope -ActivationFilter Worker -AllowLazy ([bool]$Init.LazyPluginImport) -PassThru
+  if ($PluginLoad -and $PluginLoad.LoadPlugin) {
+    $PreviousPluginLoaderState = PluginStore\Set-DumplingsActivePluginLoader -Loader $PluginLoad.LoadPlugin -SelectedIds $PluginLoad.SelectedIds
+    $HasPluginLoaderBinding = $true
+  }
   if ($PluginLoad.Runtime) {
     $WorkerHookContext.PluginRuntime = $PluginLoad.Runtime
     $WorkerHookContext.PluginRegistry = $PluginLoad.Runtime.Registry
@@ -351,6 +357,11 @@ try {
     }
   } catch { $null = $_ }
   if ($HasLazyCommandHook) { $ExecutionContext.InvokeCommand.CommandNotFoundAction = $PreviousCommandNotFoundAction }
+  if ($HasPluginLoaderBinding) {
+    $null = PluginStore\Set-DumplingsActivePluginLoader `
+      -Loader ($PreviousPluginLoaderState ? $PreviousPluginLoaderState.Loader : $null) `
+      -SelectedIds ($PreviousPluginLoaderState ? $PreviousPluginLoaderState.SelectedIds : $null)
+  }
   if ($CoordinatorRpcBound) { try { CoordinatorRpc\Clear-DumplingsCoordinatorRpcClient } catch { $null = $_ } }
   try { if ($PluginLoad -and $PluginLoad.Runtime) { $PluginLoad.Runtime.Dispose() } } catch { $null = $_ }
   if ($TaskProvidersInitialized) { TaskProviders\Clear-DumplingsTaskProviders }

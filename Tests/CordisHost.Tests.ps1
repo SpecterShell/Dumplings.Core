@@ -280,6 +280,7 @@ Describe 'Hierarchical Realms, ResourceScope ownership, and Lazy plugin loading'
     $null = New-CordisFixturePlugin -Store $Store -Id 'Lazy.Parser' -Fields @{
       Activation = "'Lazy'"
       Modules    = "@('HeavyParser.psm1')"
+      Exports    = "@('Invoke-LazyHeavyParser')"
       Runtime    = "'Runtime.ps1'"
     } -Files @{
       'HeavyParser.psm1' = @"

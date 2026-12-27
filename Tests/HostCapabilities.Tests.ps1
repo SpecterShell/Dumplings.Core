@@ -321,10 +321,18 @@ Describe 'Cordis Host.* capability overrides and lifecycle' {
 }
 '@
     }
+    $null = New-HostCapFixturePlugin -Store $Store -Id 'Fixture.WorkerOnly' -Fields @{
+      Activation = "'Lazy'"
+      Modules    = "@('KeepOpenWorkerOnly.psm1')"
+      Exports    = "@('Get-KeepOpenWorkerOnly')"
+    } -Files @{
+      'KeepOpenWorkerOnly.psm1' = 'function Get-KeepOpenWorkerOnly { "worker" }; Export-ModuleMember -Function Get-KeepOpenWorkerOnly'
+    }
     $Preset = Join-Path $Root 'Preset.yaml'
     Set-Content -LiteralPath $Preset @'
 - { id: store, name: 'core:plugin-store', config: { path: Store } }
 - { id: keep, name: Fixture.KeepOpen }
+- { id: worker-only, name: Fixture.WorkerOnly }
 '@
     Push-Location -LiteralPath $Root
     try {
@@ -332,10 +340,24 @@ Describe 'Cordis Host.* capability overrides and lifecycle' {
       try {
         $Handle.Runtime.Registry.Resolve('fixture.keepopen', 'keep').Status | Should -BeExactly 'alive'
         (Get-Module -Name KeepOpenProbe) | Should -Not -BeNullOrEmpty
+        # Host handle binds Import-DumplingsPlugin for its lifetime and enforces Host activation boundaries.
+        (Import-DumplingsPlugin -Id 'Fixture.KeepOpen' -PassThru) | Should -BeExactly 'Fixture.KeepOpen'
+        { Import-DumplingsPlugin -Id 'Fixture.WorkerOnly' } | Should -Throw '*outside the active selection*'
       } finally {
         $Handle.Dispose()
       }
       (Get-Module -Name KeepOpenProbe) | Should -BeNullOrEmpty
+      { Import-DumplingsPlugin -Id 'Fixture.KeepOpen' } | Should -Throw '*active Dumplings plugin load plan*'
+
+      # A second Dispose() on Handle A must NOT clobber a newer HostHandle B's active plugin loader binding.
+      $HandleB = Start-DumplingsHost -PresetPath $Preset -KeepOpen
+      try {
+        $Handle.Dispose()
+        (Import-DumplingsPlugin -Id 'Fixture.KeepOpen' -PassThru) | Should -BeExactly 'Fixture.KeepOpen'
+      } finally {
+        $HandleB.Dispose()
+      }
+      { Import-DumplingsPlugin -Id 'Fixture.KeepOpen' } | Should -Throw '*active Dumplings plugin load plan*'
     } finally {
       Pop-Location
     }
@@ -415,6 +437,7 @@ Describe 'Zero-cost Activation=Lazy worker loading and DefaultsData caching' {
     $null = New-HostCapFixturePlugin -Store $Store -Id 'Lazy.Heavy' -Fields @{
       Activation = "'Lazy'"
       Modules    = "@('LazyHeavyProbe.psm1')"
+      Exports    = "@('Invoke-LazyHeavyProbe')"
       Runtime    = "'Runtime.ps1'"
       Defaults   = "'Defaults.psd1'"
     } -Files @{
@@ -486,6 +509,7 @@ Describe 'Zero-cost Activation=Lazy worker loading and DefaultsData caching' {
     $null = New-HostCapFixturePlugin -Store $Store -Id 'Lazy.Configurable' -Fields @{
       Activation = "'Lazy'"
       Modules    = "@('LazyConfigurable.psm1')"
+      Exports    = "@('Get-LazyConfigurableValue')"
       Runtime    = "'Runtime.ps1'"
       Defaults   = "'Defaults.psd1'"
     } -Files @{
@@ -560,6 +584,7 @@ if (Get-Command Register-DumplingsTaskProvider -ErrorAction Ignore) {
     $null = New-HostCapFixturePlugin -Store $Store -Id 'Lazy.Used' -Fields @{
       Activation = "'Lazy'"
       Modules    = "@('LazyUsed.psm1')"
+      Exports    = "@('Get-LazyWorkerInfo', 'glwi')"
       Runtime    = "'Runtime.ps1'"
       Defaults   = "'Defaults.psd1'"
     } -Files @{
@@ -584,11 +609,35 @@ Export-ModuleMember -Function @(
     $null = New-HostCapFixturePlugin -Store $Store -Id 'Lazy.Unused' -Fields @{
       Activation = "'Lazy'"
       Modules    = "@('LazyUnused.psm1')"
+      Exports    = "@('Get-LazyUnusedSentinel')"
     } -Files @{
       'LazyUnused.psm1' = @'
 function Get-LazyUnusedSentinel { 'should-never-load' }
 Export-ModuleMember -Function Get-LazyUnusedSentinel
 '@
+    }
+    $null = New-HostCapFixturePlugin -Store $Store -Id 'Lazy.Explicit' -Fields @{
+      Activation = "'Lazy'"
+      Modules    = "@('LazyExplicit.psm1')"
+      Exports    = "@('Get-LazyExplicitMarker')"
+    } -Files @{
+      'LazyExplicit.psm1' = @'
+function Get-LazyExplicitMarker { 'explicit-ok' }
+Export-ModuleMember -Function Get-LazyExplicitMarker
+'@
+    }
+    $null = New-HostCapFixturePlugin -Store $Store -Id 'Host.Excluded' -Fields @{
+      Activation = "'Host'"
+      Modules    = "@('HostExcluded.psm1')"
+    } -Files @{
+      'HostExcluded.psm1' = "function Get-HostExcludedMarker { 'host-only' }; Export-ModuleMember -Function Get-HostExcludedMarker"
+    }
+    $null = New-HostCapFixturePlugin -Store $Store -Id 'Unselected.Gpl' -Fields @{
+      Activation = "'Lazy'"
+      Modules    = "@('UnselectedGpl.psm1')"
+      Exports    = "@('Get-UnselectedGplMarker')"
+    } -Files @{
+      'UnselectedGpl.psm1' = "function Get-UnselectedGplMarker { 'gpl-nope' }; Export-ModuleMember -Function Get-UnselectedGplMarker"
     }
 
     $Preset = Join-Path $Root 'Preset.yaml'
@@ -597,6 +646,8 @@ Export-ModuleMember -Function Get-LazyUnusedSentinel
 - { id: provider, name: Fixture.SimpleProvider }
 - { id: used, name: Lazy.Used, config: { Prefix: 'cfg-prefix' } }
 - { id: unused, name: Lazy.Unused }
+- { id: explicit, name: Lazy.Explicit }
+- { id: host-excluded, name: Host.Excluded }
 '@
     Set-Content -LiteralPath (Join-Path $Root 'Preference.yaml') "LazyPluginImport: true`nTimeout: 30"
 
@@ -610,9 +661,16 @@ param(`$Context)
 `$BeforeUnused = `$null -ne (Get-Module -Name LazyUnused)
 `$ViaModule = Invoke-SimpleLazyBridge -InputValue 'FromMod'
 `$ViaAlias = glwi -Value 'FromAlias' -Upper
+`$HostBlocked = `$false
+try { Import-DumplingsPlugin -Id 'Host.Excluded' } catch { `$HostBlocked = `$true }
+`$GplBlocked = `$false
+try { Import-DumplingsPlugin -Id @('Lazy.Explicit', 'Unselected.Gpl') } catch { `$GplBlocked = `$true }
+`$AtomicUntouched = `$null -eq (Get-Module -Name LazyExplicit)
+`$Imported = Import-DumplingsPlugin -Id 'Lazy.Explicit' -PassThru
+`$ExplicitVal = Get-LazyExplicitMarker
 `$AfterUsed = `$null -ne (Get-Module -Name LazyUsed)
 `$AfterUnused = `$null -ne (Get-Module -Name LazyUnused)
-Set-Content -LiteralPath '$OutputFile' -Value "`$BeforeUsed|`$BeforeUnused|`$ViaModule|`$ViaAlias|`$AfterUsed|`$AfterUnused"
+Set-Content -LiteralPath '$OutputFile' -Value "`$BeforeUsed|`$BeforeUnused|`$ViaModule|`$ViaAlias|`$HostBlocked|`$GplBlocked|`$AtomicUntouched|`$Imported|`$ExplicitVal|`$AfterUsed|`$AfterUnused"
 "@
 
     $OriginalCnf = $ExecutionContext.InvokeCommand.CommandNotFoundAction
@@ -625,9 +683,10 @@ Set-Content -LiteralPath '$OutputFile' -Value "`$BeforeUsed|`$BeforeUnused|`$Via
         )) {
         Remove-Item -LiteralPath $OutputFile -Force -ErrorAction SilentlyContinue
         & (Join-Path $CoreRoot 'Index.ps1') -Name @('Alpha') -Path $TasksRoot -PresetPath $Preset -ThrottleLimit $RunSpec.Limit -WorkerIsolation $RunSpec.Isolation -EnableWrite $false -EnableMessage $false -EnableSubmit $false -Dry
-        (Get-Content -LiteralPath $OutputFile -Raw).Trim() | Should -BeExactly 'False|False|cfg-prefix:FromMod|CFG-PREFIX:FROMALIAS|True|False'
+        (Get-Content -LiteralPath $OutputFile -Raw).Trim() | Should -BeExactly 'False|False|cfg-prefix:FromMod|CFG-PREFIX:FROMALIAS|True|True|True|Lazy.Explicit|explicit-ok|True|False'
         (Get-Module -Name LazyUsed) | Should -BeNullOrEmpty
         (Get-Module -Name LazyUnused) | Should -BeNullOrEmpty
+        (Get-Module -Name LazyExplicit) | Should -BeNullOrEmpty
         $ExecutionContext.InvokeCommand.CommandNotFoundAction | Should -Be $OriginalCnf
       }
     } finally {
@@ -635,45 +694,37 @@ Set-Content -LiteralPath '$OutputFile' -Value "`$BeforeUsed|`$BeforeUnused|`$Via
     }
   }
 
-  It 'discovers bare-comma multiline Export-ModuleMember commands, falls back to eager on wildcard exports, and rolls back failed Initialize.ps1 cleanly' {
+  It 'uses declarative Exports without AST scanning, falls back eagerly when omitted, enforces ownership reservations, and rolls back failed Initialize.ps1 cleanly' {
     $null = New-HostCapFixturePlugin -Store $Store -Id 'Lazy.Dep' -Fields @{
       Activation = "'Lazy'"
       Modules    = "@('LazyDep.psm1')"
+      Exports    = "@('Get-LazyDepHelper')"
     } -Files @{
       'LazyDep.psm1' = @'
 function Get-LazyDepHelper { 'dep-ok' }
 Export-ModuleMember -Function Get-LazyDepHelper
 '@
     }
-    $null = New-HostCapFixturePlugin -Store $Store -Id 'Lazy.Multiline' -Fields @{
+    $null = New-HostCapFixturePlugin -Store $Store -Id 'Lazy.Declared' -Fields @{
       Activation   = "'Lazy'"
       Dependencies = "@('Lazy.Dep')"
-      Modules      = "@('LazyMulti.psm1')"
+      Modules      = "@('LazyDeclared.psm1')"
+      Exports      = "@('Get-LazyFirst', 'Get-LazySecond')"
     } -Files @{
-      'LazyMulti.psm1' = @'
+      'LazyDeclared.psm1' = @'
 function Get-LazyFirst { 'first' }
 function Get-LazySecond { "second:$(Get-LazyDepHelper)" }
-Export-ModuleMember -Function Get-LazyFirst,
-  Get-LazySecond
+Export-ModuleMember -Function Get-LazyFirst, Get-LazySecond
 '@
     }
-    $null = New-HostCapFixturePlugin -Store $Store -Id 'Lazy.Wildcard' -Fields @{
-      Activation = "'Lazy'"
-      Modules    = "@('LazyWild.psm1')"
+    $null = New-HostCapFixturePlugin -Store $Store -Id 'Lazy.OmittedExports' -Fields @{
+      Activation   = "'Lazy'"
+      Dependencies = "@('Lazy.Dep')"
+      Modules      = "@('LazyOmitted.psm1')"
     } -Files @{
-      'LazyWild.psm1' = @'
-function Get-LazyWildcardCmd { 'wild-ok' }
-Export-ModuleMember -Function *
-'@
-    }
-    $null = New-HostCapFixturePlugin -Store $Store -Id 'Lazy.Dynamic' -Fields @{
-      Activation = "'Lazy'"
-      Modules    = "@('LazyDyn.psm1')"
-    } -Files @{
-      'LazyDyn.psm1' = @'
-function Get-LazyDynamicCmd { 'dyn-ok' }
-$Exports = @('Get-LazyDynamicCmd')
-Export-ModuleMember -Function $Exports
+      'LazyOmitted.psm1' = @'
+function Get-LazyOmittedCmd { "omitted:$(Get-LazyDepHelper)" }
+Export-ModuleMember -Function Get-LazyOmittedCmd
 '@
     }
     $FailFlag = Join-Path $Root 'init-fail.flag'
@@ -681,6 +732,7 @@ Export-ModuleMember -Function $Exports
     $null = New-HostCapFixturePlugin -Store $Store -Id 'Lazy.FlakyInit' -Fields @{
       Activation = "'Lazy'"
       Modules    = "@('LazyFlaky.psm1')"
+      Exports    = "@('Get-LazyFlakyValue')"
       Initialize = "'Initialize.ps1'"
       Runtime    = "'Runtime.ps1'"
       Defaults   = "'Defaults.psd1'"
@@ -700,9 +752,8 @@ if (Test-Path -LiteralPath '$FailFlag') { throw 'Simulated Initialize.ps1 failur
     $Preset = Join-Path $Root 'Preset.yaml'
     Set-Content -LiteralPath $Preset @'
 - { id: store, name: 'core:plugin-store', config: { path: Store } }
-- { id: multi, name: Lazy.Multiline }
-- { id: wild, name: Lazy.Wildcard }
-- { id: dyn, name: Lazy.Dynamic }
+- { id: declared, name: Lazy.Declared }
+- { id: omitted, name: Lazy.OmittedExports }
 - { id: flaky, name: Lazy.FlakyInit, config: { Mode: 'recovered-override' } }
 '@
 
@@ -711,58 +762,63 @@ if (Test-Path -LiteralPath '$FailFlag') { throw 'Simulated Initialize.ps1 failur
     try {
       $Loaded = . (Join-Path $CoreRoot 'Libraries/Import-DumplingsPluginLoadPlan.ps1') -Plan $Plan -ActivationFilter Worker -AllowLazy $true -PassThru
 
-      # 1. Bare-comma continuation line command Get-LazySecond is discovered by AST parser without loading LazyMulti or LazyDep
-      $Loaded.LazyCommands['Get-LazyFirst'] | Should -BeExactly 'Lazy.Multiline'
-      $Loaded.LazyCommands['Get-LazySecond'] | Should -BeExactly 'Lazy.Multiline'
-      (Get-Module -Name LazyMulti) | Should -BeNullOrEmpty
-      (Get-Module -Name LazyDep) | Should -BeNullOrEmpty
+      # 1. Declared Lazy plugin stays unloaded while Lazy.OmittedExports falls back to eager and pulls in Lazy.Dep
+      #    without tripping Lazy.Dep's own reservation, and already-loaded Lazy.Dep commands are omitted from LazyCommands.
+      $Loaded.LazyCommands['Get-LazyFirst'] | Should -BeExactly 'Lazy.Declared'
+      $Loaded.LazyCommands['Get-LazySecond'] | Should -BeExactly 'Lazy.Declared'
+      $Loaded.LazyCommands.ContainsKey('Get-LazyDepHelper') | Should -BeFalse
+      (Get-Module -Name LazyDeclared) | Should -BeNullOrEmpty
+      (Get-Module -Name LazyOmitted) | Should -Not -BeNullOrEmpty
+      (Get-Module -Name LazyDep) | Should -Not -BeNullOrEmpty
+      (Get-LazyOmittedCmd) | Should -BeExactly 'omitted:dep-ok'
 
-      # 2. Wildcard Export-ModuleMember -Function * resolves top-level functions statically and stays Lazy;
-      #    dynamic Export-ModuleMember -Function $Exports falls back to eager load immediately
-      $Loaded.LazyCommands['Get-LazyWildcardCmd'] | Should -BeExactly 'Lazy.Wildcard'
-      (Get-Module -Name LazyWild) | Should -BeNullOrEmpty
-      (Get-Module -Name LazyDyn) | Should -Not -BeNullOrEmpty
-      (Get-LazyDynamicCmd) | Should -BeExactly 'dyn-ok'
+      # 2. Mutating the returned SelectedIds set must NOT bypass LoadPlugin's private activation boundary.
+      $null = $Loaded.SelectedIds.Add('NonExistent.OrHostOnly')
+      { & $Loaded.LoadPlugin 'NonExistent.OrHostOnly' } | Should -Throw '*outside the active selection*'
 
-      # 3. Calling continuation-line command loads Lazy.Multiline AND its lazy dependency Lazy.Dep
-      $Loaded.Runtime.LoadPlugin($Loaded.LazyCommands['Get-LazySecond'])
+      # 3. Demand loading Lazy.Declared imports it cleanly
+      $Loaded.Runtime.LoadPlugin('Lazy.Declared')
       (Get-LazySecond) | Should -BeExactly 'second:dep-ok'
 
-      # 4. Failed Initialize.ps1 rolls back module import, command owners, LoadedSet, and deferred config cleanly
+      # 3. Failed Initialize.ps1 rolls back module import, command owners, LoadedSet, and deferred config cleanly
       { $Loaded.Runtime.LoadPlugin('Lazy.FlakyInit') } | Should -Throw '*Simulated Initialize.ps1 failure*'
       (Get-Module -Name LazyFlaky) | Should -BeNullOrEmpty
       @($Loaded.LoadedModules | Where-Object Name -CEQ 'LazyFlaky').Count | Should -Be 0
 
-      # 5. Retrying after fixing failure succeeds without duplicate-owner error and still applies deferred config
+      # 4. Retrying after fixing failure succeeds without duplicate-owner error and still applies deferred config
       Remove-Item -LiteralPath $FailFlag -Force
       { $Loaded.Runtime.LoadPlugin('Lazy.FlakyInit') } | Should -Not -Throw
       (Get-LazyFlakyValue) | Should -BeExactly 'recovered-override'
 
-      # 6. A .psd1 manifest omitting FunctionsToExport or AliasesToExport with RootModule is treated as unresolved (falls back to eager)
-      $null = New-HostCapFixturePlugin -Store $Store -Id 'Lazy.OmittedPsd1' -Fields @{
-        Activation = "'Lazy'"
-        Modules    = "@('LazyOmitted.psd1')"
+      # 5. Upfront reservation rejects conflicting command names between a Lazy plugin and an Eager plugin regardless of order
+      $null = New-HostCapFixturePlugin -Store $Store -Id 'Eager.Collider' -Fields @{
+        Modules = "@('EagerCollider.psm1')"
       } -Files @{
-        'LazyOmitted.psd1' = "@{ RootModule = 'LazyOmitted.psm1'; ModuleVersion = '1.0.0'; FunctionsToExport = @('Get-LazyOmittedCmd') }"
-        'LazyOmitted.psm1' = "function Get-LazyOmittedCmd { 'omitted-ok' }`nSet-Alias -Name gloc -Value Get-LazyOmittedCmd`nExport-ModuleMember -Function Get-LazyOmittedCmd -Alias gloc"
+        'EagerCollider.psm1' = "function Get-CollisionCmd { 'eager' }; Export-ModuleMember -Function Get-CollisionCmd"
       }
-      $OmittedPreset = Join-Path $Root 'PresetOmitted.yaml'
-      Set-Content -LiteralPath $OmittedPreset @'
+      $null = New-HostCapFixturePlugin -Store $Store -Id 'Lazy.Collider' -Fields @{
+        Activation = "'Lazy'"
+        Modules    = "@('LazyCollider.psm1')"
+        Exports    = "@('Get-CollisionCmd')"
+      } -Files @{
+        'LazyCollider.psm1' = "function Get-CollisionCmd { 'lazy' }; Export-ModuleMember -Function Get-CollisionCmd"
+      }
+      $CollidePreset = Join-Path $Root 'PresetCollide.yaml'
+      Set-Content -LiteralPath $CollidePreset @'
 - { id: store, name: 'core:plugin-store', config: { path: Store } }
-- { id: omitted, name: Lazy.OmittedPsd1 }
+- { id: eager-c, name: Eager.Collider }
+- { id: lazy-c, name: Lazy.Collider }
 '@
-      $OmittedPlan = Get-DumplingsPluginLoadPlan -Path $OmittedPreset
-      $OmittedLoaded = . (Join-Path $CoreRoot 'Libraries/Import-DumplingsPluginLoadPlan.ps1') -Plan $OmittedPlan -ActivationFilter Worker -AllowLazy $true -PassThru
+      $CollidePlan = Get-DumplingsPluginLoadPlan -Path $CollidePreset
       try {
-        (Get-Module -Name LazyOmitted) | Should -Not -BeNullOrEmpty
-        (gloc) | Should -BeExactly 'omitted-ok'
+        { . (Join-Path $CoreRoot 'Libraries/Import-DumplingsPluginLoadPlan.ps1') -Plan $CollidePlan -ActivationFilter Worker -AllowLazy $true -PassThru } |
+          Should -Throw '*Command*Get-CollisionCmd*more than one*'
       } finally {
-        if ($OmittedLoaded -and $OmittedLoaded.Runtime) { $OmittedLoaded.Runtime.Dispose() }
-        Get-Module -Name LazyOmitted | Remove-Module -Force -ErrorAction SilentlyContinue
+        Get-Module -Name EagerCollider, LazyCollider | Remove-Module -Force -ErrorAction SilentlyContinue
       }
     } finally {
       if ($Loaded -and $Loaded.Runtime) { $Loaded.Runtime.Dispose() }
-      foreach ($M in 'LazyMulti', 'LazyDep', 'LazyWild', 'LazyDyn', 'LazyFlaky') {
+      foreach ($M in 'LazyDeclared', 'LazyDep', 'LazyOmitted', 'LazyFlaky') {
         Get-Module -Name $M | Remove-Module -Force -ErrorAction SilentlyContinue
       }
     }

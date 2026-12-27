@@ -56,6 +56,8 @@ foreach ($LoadedModule in (Get-Module)) {
 }
 $TaskProvidersInitialized = $false
 $PluginLoad = $null
+$HasPluginLoaderBinding = $false
+$PreviousPluginLoaderState = $null
 $HasLazyCommandHook = $false
 $PreviousCommandNotFoundAction = $null
 try {
@@ -75,6 +77,10 @@ try {
     $CoordinatorRuntime = if ($Context.Contains('CoordinatorPluginRuntime')) { $Context.CoordinatorPluginRuntime } else { $null }
     $SkipRuntimeIds = if ($Context.Contains('CoordinatorPluginIds') -and $Context.CoordinatorPluginIds) { [string[]]@($Context.CoordinatorPluginIds) } else { @() }
     $PluginLoad = . (Join-Path $Context.CorePath 'Libraries/Import-DumplingsPluginLoadPlan.ps1') -Plan $Context.PluginPlan -Scope $WorkerHookContext.Scope -ActivationFilter Worker -AllowLazy $AllowLazy -SkipRuntimeIds $SkipRuntimeIds -PassThru
+    if ($PluginLoad -and $PluginLoad.LoadPlugin) {
+      $PreviousPluginLoaderState = PluginStore\Set-DumplingsActivePluginLoader -Loader $PluginLoad.LoadPlugin -SelectedIds $PluginLoad.SelectedIds
+      $HasPluginLoaderBinding = $true
+    }
     if ($PluginLoad.Runtime) {
       $WorkerHookContext.PluginRuntime = $PluginLoad.Runtime
       $WorkerHookContext.PluginRegistry = $PluginLoad.Runtime.Registry
@@ -359,6 +365,11 @@ try {
     } finally {
       if ($HasLazyCommandHook) {
         $ExecutionContext.InvokeCommand.CommandNotFoundAction = $PreviousCommandNotFoundAction
+      }
+      if ($HasPluginLoaderBinding) {
+        $null = PluginStore\Set-DumplingsActivePluginLoader `
+          -Loader ($PreviousPluginLoaderState ? $PreviousPluginLoaderState.Loader : $null) `
+          -SelectedIds ($PreviousPluginLoaderState ? $PreviousPluginLoaderState.SelectedIds : $null)
       }
       try {
         if ($PluginLoad -and $PluginLoad.Runtime) {

@@ -150,6 +150,8 @@ function Start-DumplingsHost {
   $HostState = $null
   $HostLoad = $null
   $HostRuntime = $null
+  $HasPluginLoaderBinding = $false
+  $PreviousPluginLoaderState = $null
   $PluginPlan = $null
   $CachePath = $null
   $ReturnedLiveHandle = $false
@@ -237,6 +239,10 @@ function Start-DumplingsHost {
       $HostContext.LoadedActivation = 'All'
     } else {
       $HostContext.LoadedActivation = 'None'
+    }
+    if ($HostLoad -and $HostLoad.LoadPlugin) {
+      $PreviousPluginLoaderState = PluginStore\Set-DumplingsActivePluginLoader -Loader $HostLoad.LoadPlugin -SelectedIds $HostLoad.SelectedIds
+      $HasPluginLoaderBinding = $true
     }
 
     if ($HostRuntime) {
@@ -436,7 +442,11 @@ function Start-DumplingsHost {
 
     if ($ReturnedLiveHandle) {
       $ClearHostModules = Get-Command Clear-HostLoadedPluginModule -ErrorAction Stop
+      $SetActivePluginLoader = Get-Command PluginStore\Set-DumplingsActivePluginLoader -ErrorAction Stop
+      $DisposeState = @{ Disposed = $false; RestorePending = $HasPluginLoaderBinding }
       $DisposeClosure = {
+        if ($DisposeState.Disposed) { return }
+        $DisposeState.Disposed = $true
         try {
           if ($HostRuntime) {
             try { PluginRuntime\Invoke-DumplingsPluginHook -Runtime $HostRuntime -Name 'host:stopping' -Context $HostContext -Reverse }
@@ -444,6 +454,12 @@ function Start-DumplingsHost {
             $HostRuntime.Dispose()
           }
         } finally {
+          if ($DisposeState.RestorePending) {
+            $DisposeState.RestorePending = $false
+            $null = & $SetActivePluginLoader `
+              -Loader ($PreviousPluginLoaderState ? $PreviousPluginLoaderState.Loader : $null) `
+              -SelectedIds ($PreviousPluginLoaderState ? $PreviousPluginLoaderState.SelectedIds : $null)
+          }
           if ($HostScope) { $HostScope.Dispose() }
           if ($HostState.CachePath -and (Test-Path -LiteralPath $HostState.CachePath)) {
             Remove-Item -LiteralPath $HostState.CachePath -Recurse -Force -ErrorAction Continue -ProgressAction SilentlyContinue
@@ -474,6 +490,13 @@ function Start-DumplingsHost {
         catch { Write-Log "Host stopping hook failed: $_" -Level Warning }
         try { $HostRuntime.Dispose() }
         catch { Write-Log "Host runtime cleanup failed: $_" -Level Warning }
+      }
+      if ($HasPluginLoaderBinding) {
+        try {
+          $null = PluginStore\Set-DumplingsActivePluginLoader `
+            -Loader ($PreviousPluginLoaderState ? $PreviousPluginLoaderState.Loader : $null) `
+            -SelectedIds ($PreviousPluginLoaderState ? $PreviousPluginLoaderState.SelectedIds : $null)
+        } catch { Write-Log "Host plugin loader cleanup failed: $_" -Level Warning }
       }
       if ($HostScope) {
         try { $HostScope.Dispose() }

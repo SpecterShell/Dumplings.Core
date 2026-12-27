@@ -242,22 +242,20 @@ function Get-DumplingsPluginLoadPlan {
   }
   $Selections = @($PluginRows | ForEach-Object Name)
   $DefaultsCache = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
-  $LazyExportCache = [Collections.Concurrent.ConcurrentDictionary[string, object]]::new($(if ($IsWindows) { [StringComparer]::OrdinalIgnoreCase } else { [StringComparer]::Ordinal }))
   $Entries = @(Resolve-PluginLoadEntry -Catalog $Catalog -Selection $Selections -RuntimeOwner @($Instances.get_Values() | ForEach-Object Owner) -TaskOwner @($TaskDefaults.get_Values() | ForEach-Object Name) -DefaultsCache $DefaultsCache)
   [pscustomobject]@{
-    PresetPath      = $PresetPath
-    IncludedFiles   = $Folded.IncludedFiles
-    PatchPaths      = $ResolvedPatchPaths
-    Entries         = $Entries
-    Directories     = @($Entries | ForEach-Object Directory)
-    Rows            = @($Rows.get_Values())
-    Groups          = $Groups
-    Instances       = $Instances
-    Catalog         = $Catalog
-    RowIndex        = $Rows
-    TaskDefaults    = $TaskDefaults
-    DefaultsCache   = $DefaultsCache
-    LazyExportCache = $LazyExportCache
+    PresetPath    = $PresetPath
+    IncludedFiles = $Folded.IncludedFiles
+    PatchPaths    = $ResolvedPatchPaths
+    Entries       = $Entries
+    Directories   = @($Entries | ForEach-Object Directory)
+    Rows          = @($Rows.get_Values())
+    Groups        = $Groups
+    Instances     = $Instances
+    Catalog       = $Catalog
+    RowIndex      = $Rows
+    TaskDefaults  = $TaskDefaults
+    DefaultsCache = $DefaultsCache
   }
 }
 
@@ -480,29 +478,108 @@ function Add-DumplingsTaskPluginSelection {
   } else {
     [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
   }
-  $LazyExportCache = if ($Plan.PSObject.Properties['LazyExportCache'] -and $null -ne $Plan.LazyExportCache) {
-    $Plan.LazyExportCache
-  } else {
-    [Collections.Concurrent.ConcurrentDictionary[string, object]]::new($(if ($IsWindows) { [StringComparer]::OrdinalIgnoreCase } else { [StringComparer]::Ordinal }))
-  }
   $Entries = @(Resolve-PluginLoadEntry -Catalog $Plan.Catalog -Selection ($RootOwners + @($Owners)) -RuntimeOwner $RuntimeOwners -TaskOwner ($TaskOwners + @($Plan.TaskDefaults.get_Values() | ForEach-Object Name)) -DefaultsCache $DefaultsCache)
   # Worker imports are shared. Root lifecycle hooks remain restricted to root owners.
   [pscustomobject]@{
-    PresetPath      = $Plan.PresetPath
-    IncludedFiles   = if ($Plan.PSObject.Properties['IncludedFiles']) { $Plan.IncludedFiles } else { @() }
-    PatchPaths      = $Plan.PatchPaths
-    Entries         = $Entries
-    Directories     = @($Entries | ForEach-Object Directory)
-    Rows            = $Plan.Rows
-    Groups          = $Plan.Groups
-    Instances       = $Plan.Instances
-    Catalog         = $Plan.Catalog
-    RowIndex        = $Plan.RowIndex
-    TaskDefaults    = $Plan.TaskDefaults
-    DefaultsCache   = $DefaultsCache
-    LazyExportCache = $LazyExportCache
+    PresetPath    = $Plan.PresetPath
+    IncludedFiles = if ($Plan.PSObject.Properties['IncludedFiles']) { $Plan.IncludedFiles } else { @() }
+    PatchPaths    = $Plan.PatchPaths
+    Entries       = $Entries
+    Directories   = @($Entries | ForEach-Object Directory)
+    Rows          = $Plan.Rows
+    Groups        = $Plan.Groups
+    Instances     = $Plan.Instances
+    Catalog       = $Plan.Catalog
+    RowIndex      = $Plan.RowIndex
+    TaskDefaults  = $Plan.TaskDefaults
+    DefaultsCache = $DefaultsCache
+  }
+}
+
+$Script:ActivePluginLoaderState = $null
+
+function Set-DumplingsActivePluginLoader {
+  <#
+  .SYNOPSIS
+    Bind or restore the runspace-local plugin demand loader used by Import-DumplingsPlugin.
+  .PARAMETER Loader
+    Demand loader closure returned by Import-DumplingsPluginLoadPlan.ps1. Pass $null to clear.
+  .PARAMETER SelectedIds
+    Optional set of plugin IDs eligible in the active activation filter, used to validate multi-ID
+    requests up front before loading any plugin.
+  .OUTPUTS
+    The previous active loader state object (or $null) for restoration in a finally block.
+  #>
+  [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Internal runspace-local plugin loader registration.')]
+  param (
+    [AllowNull()][scriptblock]$Loader,
+    [AllowNull()][object]$SelectedIds
+  )
+
+  $Previous = $Script:ActivePluginLoaderState
+  if ($null -eq $Loader) {
+    $Script:ActivePluginLoaderState = $null
+  } else {
+    $CopiedSelectedIds = if ($null -ne $SelectedIds) {
+      [Collections.Generic.HashSet[string]]::new([string[]]@($SelectedIds), [StringComparer]::Ordinal)
+    } else {
+      $null
+    }
+    $Script:ActivePluginLoaderState = [pscustomobject]@{
+      Loader      = $Loader
+      SelectedIds = $CopiedSelectedIds
+    }
+  }
+  return $Previous
+}
+
+function Import-DumplingsPlugin {
+  <#
+  .SYNOPSIS
+    Explicitly load one or more selected Dumplings plugins and their dependencies into the current runspace.
+  .PARAMETER Id
+    Case-sensitive plugin ID(s) present in the active preset and activation filter.
+  .PARAMETER PassThru
+    Return the loaded plugin ID(s).
+  #>
+  [CmdletBinding()]
+  [OutputType([string])]
+  param (
+    [Parameter(Mandatory, Position = 0, ValueFromPipeline)][string[]]$Id,
+    [switch]$PassThru
+  )
+
+  begin {
+    $PendingIds = [Collections.Generic.List[string]]::new()
+  }
+
+  process {
+    foreach ($PluginId in $Id) {
+      if ([string]::IsNullOrWhiteSpace($PluginId)) {
+        throw 'Plugin ID must be a nonempty string.'
+      }
+      $PendingIds.Add($PluginId)
+    }
+  }
+
+  end {
+    $State = $Script:ActivePluginLoaderState
+    if ($null -eq $State -or $null -eq $State.Loader) {
+      throw 'Import-DumplingsPlugin requires an active Dumplings plugin load plan in this runspace.'
+    }
+    if ($null -ne $State.SelectedIds) {
+      foreach ($PluginId in $PendingIds) {
+        if (-not $State.SelectedIds.Contains($PluginId)) {
+          throw "Cannot load plugin '$PluginId' outside the active selection."
+        }
+      }
+    }
+    foreach ($PluginId in $PendingIds) {
+      & $State.Loader $PluginId
+      if ($PassThru) { $PluginId }
+    }
   }
 }
 
 Set-Alias -Name Import-DumplingsPluginLoadPlan -Value (Join-Path $PSScriptRoot 'Import-DumplingsPluginLoadPlan.ps1')
-Export-ModuleMember -Function Get-DumplingsPluginLoadPlan, Export-DumplingsPluginStore, Resolve-DumplingsTaskConfiguration, Read-DumplingsTaskConfiguration, Add-DumplingsTaskPluginSelection -Alias Import-DumplingsPluginLoadPlan
+Export-ModuleMember -Function Get-DumplingsPluginLoadPlan, Export-DumplingsPluginStore, Resolve-DumplingsTaskConfiguration, Read-DumplingsTaskConfiguration, Add-DumplingsTaskPluginSelection, Import-DumplingsPlugin, Set-DumplingsActivePluginLoader -Alias Import-DumplingsPluginLoadPlan
